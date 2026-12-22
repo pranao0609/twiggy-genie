@@ -20,6 +20,7 @@ from app.db.models import (
     User,
     UserProfile,
 )
+from app.policy.allergen_policy import assert_allergen_compatibility
 from app.policy.dietary_policy import assert_dietary_compatibility
 from app.policy.safety import EMPTY_ALLERGEN_NOTE, evaluate_dish_safety
 from app.schemas.cart import (
@@ -141,40 +142,21 @@ def _enforce_dish_safety(
     *,
     acknowledge_uncertain_allergen: bool,
 ) -> None:
-    safety = evaluate_dish_safety(
+    # Check allergens first to preserve canonical ALLERGEN_VIOLATION precedence over DIET_VIOLATION.
+    assert_allergen_compatibility(
+        dish_id=dish.id,
         dish_name=dish.name,
+        dish_allergens=list(dish.allergens),
+        excluded_allergens=list(profile.allergens),
+        acknowledge_uncertain_allergen=acknowledge_uncertain_allergen,
+    )
+    assert_dietary_compatibility(
         veg_type=dish.veg_type,
         jain_friendly=dish.jain_friendly,
-        dish_allergens=list(dish.allergens),
         profile_diet=profile.diet,
-        excluded_allergens=list(profile.allergens),
+        dish_id=dish.id,
+        dish_name=dish.name,
     )
-    if safety.safety_status == "blocked":
-        has_diet = any(r.startswith("diet_violation:") for r in safety.safety_reasons)
-        has_allergen = any(
-            r.startswith("allergen_tag:") or r == "fish_name_heuristic_missing_tag" for r in safety.safety_reasons
-        )
-        if has_allergen:
-            raise AppError(
-                "ALLERGEN_VIOLATION",
-                f"Dish {dish.name!r} conflicts with your allergen restrictions.",
-                status_code=422,
-                details={"dish_id": dish.id, "reasons": safety.safety_reasons},
-            )
-        if has_diet:
-            raise AppError(
-                "DIET_VIOLATION",
-                f"Dish {dish.name!r} does not match your {profile.diet.value} dietary profile.",
-                status_code=422,
-                details={"dish_id": dish.id, "reasons": safety.safety_reasons},
-            )
-    if safety.safety_status == "uncertain" and not acknowledge_uncertain_allergen:
-        raise AppError(
-            "UNCERTAIN_ALLERGEN_ACK_REQUIRED",
-            f"Dish {dish.name!r} has uncertain allergen metadata for your profile; explicit acknowledgement is required.",
-            status_code=422,
-            details={"dish_id": dish.id, "reasons": safety.safety_reasons},
-        )
 
 
 def _build_cart_snapshot(
@@ -402,7 +384,15 @@ def update_cart_item_quantity(
         if rest is None:
             raise AppError("RESTAURANT_NOT_FOUND", f"Restaurant {dish.restaurant_id!r} not found.", status_code=404)
         _enforce_restaurant_orderable_and_city(rest, profile)
-        # Re-evaluate dietary compatibility against the user's current profile on PATCH.
+        # Re-evaluate dietary AND allergen compatibility against the user's current profile on PATCH.
+        # PATCH does not accept acknowledge_uncertain_allergen overrides.
+        assert_allergen_compatibility(
+            dish_id=dish.id,
+            dish_name=dish.name,
+            dish_allergens=list(dish.allergens),
+            excluded_allergens=list(profile.allergens),
+            acknowledge_uncertain_allergen=False,
+        )
         assert_dietary_compatibility(
             veg_type=dish.veg_type,
             jain_friendly=dish.jain_friendly,
