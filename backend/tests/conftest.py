@@ -151,4 +151,5 @@ def cleanup_test_tables(migrated_seeded_db: str, test_engine) -> Generator[None,
         conn.execute(text("DELETE FROM revoked_tokens"))
         conn.execute(text("DELETE FROM rate_limit_buckets"))
         conn.execute(text("DELETE FROM audit_logs"))
+        conn.execute(text("DELETE FROM orders"))
         conn.execute(text("DELETE FROM users"))

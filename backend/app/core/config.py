@@ -41,6 +41,14 @@ class Settings(BaseSettings):
     tax_rate_bps: int = Field(default=0, ge=0, le=5000)
     enforce_open_hours_clock: bool = Field(default=False)
 
+    # Stage 9 confirmation & order lifecycle simulator settings
+    confirmation_ttl_minutes: int = Field(default=10, ge=1, le=120)
+    simulator_placed_to_accepted_seconds: int = Field(default=20, ge=1, le=3600)
+    simulator_accepted_to_preparing_seconds: int = Field(default=30, ge=1, le=3600)
+    simulator_preparing_to_out_for_delivery_seconds: int = Field(default=30, ge=1, le=3600)
+    simulator_out_for_delivery_to_delivered_seconds: int = Field(default=30, ge=1, le=3600)
+    simulator_batch_limit: int = Field(default=50, ge=1, le=500)
+
     # Multi-worker safe PostgreSQL rate limiting for public auth/eval endpoints
     rate_limit_enabled: bool = Field(default=True)
     rate_limit_signup_per_min: int = Field(default=20, ge=1, le=10000)
