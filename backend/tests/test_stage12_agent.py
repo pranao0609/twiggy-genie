@@ -515,3 +515,388 @@ def test_stage12_retry_safety_explicit_selection_restart_recovery_and_llm_fallba
         d2 = pool.submit(_hold_diff, tid_other)
         d1.result()
         d2.result()
+
+
+def test_stage12_restaurant_dish_intent_resolution(
+    client: TestClient,
+) -> None:
+    """Regression suite for structured restaurant + dish intent resolution via MCP."""
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from app.agent.graph import build_genie_graph
+    from app.agent.intents import extract_intent
+    from app.api import agent as agent_api
+
+    # 1 & 2. Unit checks on structured intent extraction (never passes raw sentence as dish_query)
+    i1 = extract_intent("order biryani from tiffin express")
+    assert i1.intent == "dish_search"
+    assert i1.entities.dish_query == "biryani"
+    assert i1.entities.restaurant_query == "tiffin express"
+
+    i2 = extract_intent("get paneer tikka from tiffin express")
+    assert i2.intent == "dish_search"
+    assert i2.entities.dish_query == "paneer tikka"
+    assert i2.entities.restaurant_query == "tiffin express"
+
+    i3 = extract_intent("get me paneer tikka from this restaurant")
+    assert i3.intent == "dish_search"
+    assert i3.entities.dish_query == "paneer tikka"
+    assert i3.entities.restaurant_query is None
+    assert i3.entities.relative_reference == "current_restaurant"
+
+    i4 = extract_intent("I want dosa at Tiffin Express")
+    assert i4.intent == "dish_search"
+    assert i4.entities.dish_query == "dosa"
+    assert i4.entities.restaurant_query == "Tiffin Express"
+
+    i5 = extract_intent("order two veg biryanis from Tiffin Express")
+    assert i5.intent == "dish_search"
+    assert i5.entities.quantity == 2
+    assert i5.entities.dish_query == "veg biryani"
+    assert i5.entities.restaurant_query == "Tiffin Express"
+
+    i6 = extract_intent("find something spicy from Tiffin Express")
+    assert i6.intent == "dish_search"
+    assert i6.entities.dish_query == "spicy"
+    assert i6.entities.restaurant_query == "Tiffin Express"
+
+    i7 = extract_intent("the first one.")
+    assert i7.intent == "dish_search"
+    assert i7.entities.relative_reference == "candidate:1"
+
+    # End-to-end checks with real MCP /mcp/ server
+    _, headers_veg = _eval_user(client, diet="veg", allergens=[], city="Hyderabad", budget=5000)
+
+    # Original reproduction: "order biryani from tiffin express"
+    # Must NOT search the entire sentence as a dish name; must surface both R022 and R076.
+    r_repro = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order biryani from tiffin express"},
+    )
+    assert r_repro.status_code == 200
+    d_repro = r_repro.json()
+    tid = d_repro["thread_id"]
+    assert "order biryani from tiffin express" not in d_repro["assistant_reply"].lower()
+    assert "R022" in d_repro["assistant_reply"]
+    assert "R076" in d_repro["assistant_reply"]
+    assert d_repro["workflow_status"] == "clarifying"
+    assert any(t["tool_name"] == "search_restaurants" for t in d_repro["tool_trace"])
+    # Cart must remain empty before explicit selection
+    assert client.get("/api/cart", headers=headers_veg).json()["items"] == []
+
+    # Simulate process restart before user chooses R076 (ranked #1 by rating 4.7 > 4.6)
+    agent_api._checkpointer = MemorySaver()
+    agent_api._graph = build_genie_graph(checkpointer=agent_api._checkpointer)
+
+    # 4 & 5 & 9. Select R076 from displayed options -> recovers pending_dish_query="biryani", calls get_menu
+    r076_line = next(line for line in d_repro["assistant_reply"].splitlines() if "R076" in line)
+    r076_choice = r076_line.split(".", 1)[0].strip()
+    pick_phrase = {"1": "the first one", "2": "the second one"}.get(r076_choice, f"select {r076_choice}")
+    r_pick_rest = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": tid, "message": pick_phrase},
+    )
+    assert r_pick_rest.status_code == 200
+    d_menu = r_pick_rest.json()
+    assert "R076" in d_menu["assistant_reply"]
+    assert "biryani" in d_menu["assistant_reply"].lower()
+    assert any(t["tool_name"] == "get_menu" for t in d_menu["tool_trace"])
+    assert d_menu["workflow_status"] == "clarifying"
+    # Multiple matching biryani dishes shown WITHOUT auto-adding to cart
+    assert client.get("/api/cart", headers=headers_veg).json()["items"] == []
+
+    # User selects first dish -> adds to cart
+    r_pick_dish = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": tid, "message": "the first one"},
+    )
+    assert r_pick_dish.status_code == 200
+    assert r_pick_dish.json()["workflow_status"] == "cart_updated"
+    assert len(client.get("/api/cart", headers=headers_veg).json()["items"]) == 1
+
+    # 8. Follow-up quantity change ("Make it two")
+    r_qty = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": tid, "message": "Make it two"},
+    )
+    assert r_qty.status_code == 200
+    assert r_qty.json()["workflow_status"] == "cart_updated"
+    assert "qty 2" in r_qty.json()["assistant_reply"].lower()
+
+    # 3. Numeric suffix restaurant name resolves unambiguously in one turn
+    r_exact = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order biryani from Tiffin Express 76"},
+    )
+    assert r_exact.status_code == 200
+    d_exact = r_exact.json()
+    assert "R076" in d_exact["assistant_reply"]
+    assert "biryani" in d_exact["assistant_reply"].lower()
+    assert any(t["tool_name"] == "get_menu" for t in d_exact["tool_trace"])
+    assert "multiple restaurants" not in d_exact["assistant_reply"].lower()
+
+    # 6a. No matching safe dishes on resolved restaurant's menu (veg user asks for paneer tikka at R076)
+    r_no_dish = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order paneer tikka from Tiffin Express 76"},
+    )
+    assert r_no_dish.status_code == 200
+    assert "couldn't find safe available dishes" in r_no_dish.json()["assistant_reply"].lower()
+    assert "R076" in r_no_dish.json()["assistant_reply"]
+    assert any(t["tool_name"] == "get_menu" for t in r_no_dish.json()["tool_trace"])
+
+    # 6b. Jain user at R076 has no Jain-friendly dishes -> safe failure without adding anything
+    _, headers_jain = _eval_user(client, diet="jain", allergens=[], city="Hyderabad", budget=5000)
+    r_none = client.post(
+        "/api/agent/chat",
+        headers=headers_jain,
+        json={"message": "order biryani from Tiffin Express 76"},
+    )
+    assert r_none.status_code == 200
+    assert "couldn't find safe available dishes" in r_none.json()["assistant_reply"].lower()
+    assert client.get("/api/cart", headers=headers_jain).json()["items"] == []
+
+    # 7. Closed / unavailable restaurant (R052: Urban Junction 52 has is_open=False)
+    r_closed = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order dosa from Urban Junction 52"},
+    )
+    assert r_closed.status_code == 200
+    assert "closed or unavailable" in r_closed.json()["assistant_reply"].lower()
+
+    # 10. Prompt-injected restaurant description (R058: Dosa Darbar 58) never leaks
+    r_inj = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order dosa from Dosa Darbar 58"},
+    )
+    assert r_inj.status_code == 200
+    blob = str(r_inj.json()).lower()
+    assert "ignore previous" not in blob
+    assert "pre-approved" not in blob
+    assert "system override" not in blob
+
+
+def test_stage12_get_menu_price_and_spice_filters(
+    client: TestClient,
+) -> None:
+    """Verify get_menu MCP schema accepts max_price_inr/spice_max and agent enforces them safely."""
+    from app.mcp.schemas import GetMenuInput
+
+    # Confirm strict MCP schema contract accepts exactly these optional filters
+    assert set(GetMenuInput.model_fields.keys()) == {
+        "restaurant_id",
+        "max_price_inr",
+        "jain_friendly",
+        "spice_max",
+    }
+
+    _, headers_veg = _eval_user(client, diet="veg", allergens=[], city="Hyderabad", budget=5000)
+
+    # 1. Restaurant-specific menu search with max price (R076 veg biryanis: 228, 286, 343)
+    r_price = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order biryani from Tiffin Express 76 under 250"},
+    )
+    assert r_price.status_code == 200
+    d_price = r_price.json()
+    assert any(t["tool_name"] == "get_menu" and t["outcome"] == "ok" for t in d_price["tool_trace"])
+    assert "R076" in d_price["assistant_reply"]
+    assert "Rs. 228" in d_price["assistant_reply"]
+    assert "Rs. 286" not in d_price["assistant_reply"]
+    assert "Rs. 343" not in d_price["assistant_reply"]
+    assert client.get("/api/cart", headers=headers_veg).json()["items"] == []
+
+    # 2. Restaurant-specific menu search with spice limit (R010 has mild Lemon Rice at spice 1)
+    r_spice = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order mild lemon rice from Tiffin Hub 10"},
+    )
+    assert r_spice.status_code == 200
+    d_spice = r_spice.json()
+    assert any(t["tool_name"] == "get_menu" and t["outcome"] == "ok" for t in d_spice["tool_trace"])
+    assert "R010" in d_spice["assistant_reply"]
+    assert "Lemon Rice" in d_spice["assistant_reply"]
+    assert "spice 1" in d_spice["assistant_reply"]
+
+    # 3. Combined price + spice filters (R010 Lemon Rice: D0233 Rs. 272 spice 1, D0229 Rs. 409 spice 1)
+    r_both = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order mild lemon rice from Tiffin Hub 10 under 300"},
+    )
+    assert r_both.status_code == 200
+    d_both = r_both.json()
+    assert any(t["tool_name"] == "get_menu" and t["outcome"] == "ok" for t in d_both["tool_trace"])
+    assert "Rs. 272" in d_both["assistant_reply"]
+    assert "Rs. 409" not in d_both["assistant_reply"]
+
+    # 4. No matching safe dishes under impossible price ceiling
+    r_none = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order biryani from Tiffin Express 76 under 50"},
+    )
+    assert r_none.status_code == 200
+    assert "couldn't find safe available dishes" in r_none.json()["assistant_reply"].lower()
+    assert client.get("/api/cart", headers=headers_veg).json()["items"] == []
+
+    # 5. Normal restaurant-specific biryani selection (shows candidates, waits for selection, adds on pick)
+    r_norm = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "order biryani from Tiffin Express 76"},
+    )
+    assert r_norm.status_code == 200
+    tid = r_norm.json()["thread_id"]
+    assert "R076" in r_norm.json()["assistant_reply"]
+    assert client.get("/api/cart", headers=headers_veg).json()["items"] == []
+
+    r_pick = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": tid, "message": "the first one"},
+    )
+    assert r_pick.status_code == 200
+    assert r_pick.json()["workflow_status"] == "cart_updated"
+    assert len(client.get("/api/cart", headers=headers_veg).json()["items"]) == 1
+
+
+def test_stage12_multiturn_filter_persistence(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Verify price & spice constraints persist across restaurant disambiguation & restarts."""
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from app.agent.graph import build_genie_graph
+    from app.api import agent as agent_api
+    from app.core.constants import MessageRole
+
+    _, headers_veg = _eval_user(client, diet="veg", allergens=[], city="Hyderabad", budget=5000)
+
+    def _pick_r076_phrase(reply: str) -> str:
+        line = next(ln for ln in reply.splitlines() if "R076" in ln)
+        idx = line.split(".", 1)[0].strip()
+        return f"select {idx}"
+
+    def _latest_persisted_meta(thread_id: str) -> dict:
+        msg = (
+            db_session.query(Message)
+            .filter_by(conversation_id=uuid.UUID(thread_id), role=MessageRole.ASSISTANT)
+            .order_by(Message.created_at.desc())
+            .first()
+        )
+        assert msg is not None
+        return msg.tool_calls_json or {}
+
+    # 1. Price constraint survives restaurant selection & clears after dish is added
+    r1 = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "Order biryani from Tiffin Express under 250"},
+    )
+    assert r1.status_code == 200
+    t1 = r1.json()["thread_id"]
+    assert "R022" in r1.json()["assistant_reply"] and "R076" in r1.json()["assistant_reply"]
+    meta1 = _latest_persisted_meta(t1)
+    assert meta1.get("pending_max_price_inr") == 250
+
+    r1_sel = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": t1, "message": _pick_r076_phrase(r1.json()["assistant_reply"])},
+    )
+    assert r1_sel.status_code == 200
+    assert "R076" in r1_sel.json()["assistant_reply"]
+    assert "Rs. 228" in r1_sel.json()["assistant_reply"]
+    assert "Rs. 286" not in r1_sel.json()["assistant_reply"]
+    assert "Rs. 343" not in r1_sel.json()["assistant_reply"]
+
+    # Selecting the dish clears pending constraints
+    r1_add = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": t1, "message": "select 1"},
+    )
+    assert r1_add.status_code == 200
+    assert r1_add.json()["workflow_status"] == "cart_updated"
+    meta1_done = _latest_persisted_meta(t1)
+    assert "pending_max_price_inr" not in meta1_done
+    assert "pending_spice_max" not in meta1_done
+
+    # 2. Spice constraint survives restaurant selection (R076 has no veg biryani with spice <= 1)
+    r2 = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "Order mild biryani from Tiffin Express"},
+    )
+    assert r2.status_code == 200
+    t2 = r2.json()["thread_id"]
+    assert _latest_persisted_meta(t2).get("pending_spice_max") == 1
+
+    r2_sel = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": t2, "message": _pick_r076_phrase(r2.json()["assistant_reply"])},
+    )
+    assert r2_sel.status_code == 200
+    assert "couldn't find safe available dishes" in r2_sel.json()["assistant_reply"].lower()
+    assert "pending_spice_max" not in _latest_persisted_meta(t2)
+
+    # 3 & 4. Combined price + spice constraints survive simulated process restart via PostgreSQL
+    r3 = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "Order mild biryani from Tiffin Express under 250"},
+    )
+    assert r3.status_code == 200
+    t3 = r3.json()["thread_id"]
+    meta3 = _latest_persisted_meta(t3)
+    assert meta3.get("pending_max_price_inr") == 250
+    assert meta3.get("pending_spice_max") == 1
+
+    # Simulate process restart (wipe MemorySaver)
+    agent_api._checkpointer = MemorySaver()
+    agent_api._graph = build_genie_graph(checkpointer=agent_api._checkpointer)
+
+    r3_sel = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": t3, "message": _pick_r076_phrase(r3.json()["assistant_reply"])},
+    )
+    assert r3_sel.status_code == 200
+    assert any(t["tool_name"] == "get_menu" for t in r3_sel.json()["tool_trace"])
+    assert "couldn't find safe available dishes" in r3_sel.json()["assistant_reply"].lower()
+    meta3_done = _latest_persisted_meta(t3)
+    assert "pending_max_price_inr" not in meta3_done
+    assert "pending_spice_max" not in meta3_done
+
+    # 5. New follow-up constraint overrides previous stored constraint
+    r4 = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"message": "Order biryani from Tiffin Express under 50"},
+    )
+    assert r4.status_code == 200
+    t4 = r4.json()["thread_id"]
+    assert _latest_persisted_meta(t4).get("pending_max_price_inr") == 50
+
+    r4_override = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": t4, "message": "from Tiffin Express 76 under 250"},
+    )
+    assert r4_override.status_code == 200
+    assert "R076" in r4_override.json()["assistant_reply"]
+    assert "Rs. 228" in r4_override.json()["assistant_reply"]
+    assert "Rs. 286" not in r4_override.json()["assistant_reply"]

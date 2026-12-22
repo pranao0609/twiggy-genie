@@ -80,6 +80,10 @@ class GenieState(TypedDict, total=False):
     restaurant_candidates: list[dict[str, Any]]
     selected_restaurant: dict[str, Any] | None
     menu_candidates: list[dict[str, Any]]
+    pending_dish_query: str | None
+    pending_quantity: int | None
+    pending_max_price_inr: int | None
+    pending_spice_max: int | None
     selected_dishes: list[dict[str, Any]]
     cart_snapshot: dict[str, Any] | None
     cart_version: int | None

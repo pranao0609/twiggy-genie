@@ -23,10 +23,66 @@ _WORD_NUMBERS: dict[str, int] = {
     "ten": 10,
 }
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
-_QTY_RE = re.compile(r"\b(?:make it|qty|quantity|set to|change to|add|order)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b", re.IGNORECASE)
+_QTY_RE = re.compile(
+    r"\b(?:make it|qty|quantity|set to|change to|add|order|get(?:\s+me)?|want|i\s+want|give\s+me|bring(?:\s+me)?)\s+"
+    r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
+    re.IGNORECASE,
+)
 _PRICE_RE = re.compile(r"\b(?:under|below|max|budget|<=)\s*(?:rs\.?|inr|₹)?\s*(\d+)\b", re.IGNORECASE)
 _CITIES = ("bengaluru", "chennai", "delhi", "hyderabad", "mumbai", "pune")
 _CUISINES = ("south indian", "north indian", "biryani", "desserts", "street food", "seafood", "healthy", "chinese")
+_RESTAURANT_ID_RE = re.compile(r"\b(R[0-9]{3})\b", re.IGNORECASE)
+_RESTAURANT_CLAUSE_RE = re.compile(
+    r"\b(?:from|at)\s+(.+?)(?=\s+\b(?:in|near|under|below|max|with|for)\b|[.!?]*$)",
+    re.IGNORECASE,
+)
+_THIS_RESTAURANT_RE = re.compile(r"^(?:this|that|the\s+same|same|current)\s+(?:restaurant|place|spot)$", re.IGNORECASE)
+_ORDINAL_MAP: dict[str, int] = {
+    "1st": 1,
+    "first": 1,
+    "2nd": 2,
+    "second": 2,
+    "3rd": 3,
+    "third": 3,
+    "4th": 4,
+    "fourth": 4,
+    "5th": 5,
+    "fifth": 5,
+}
+_DISH_KEYWORDS = (
+    "biryani",
+    "paneer",
+    "dosa",
+    "idli",
+    "rice",
+    "curry",
+    "naan",
+    "bhel",
+    "tikka",
+    "masala",
+    "thali",
+    "pulao",
+    "noodles",
+    "fried rice",
+    "roti",
+    "paratha",
+    "drink",
+    "beverage",
+    "lassi",
+    "chaas",
+    "chai",
+    "tea",
+    "coffee",
+    "juice",
+    "shake",
+    "soda",
+    "spicy",
+)
+_ACTION_FILLER_RE = re.compile(
+    r"\b(?:order|get|want|give|bring|find|show|suggest|recommend|add|please|me|some|a|an|the|"
+    r"something|anything|to\s+cart|for\s+me|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_quantity(text: str) -> int | None:
@@ -52,6 +108,46 @@ def _extract_cuisine(text_lower: str) -> str | None:
         if c in text_lower:
             return c.title()
     return None
+
+
+def _singularize_token(token: str) -> str:
+    low = token.lower()
+    if len(low) > 4 and low.endswith("ies"):
+        return low[:-3] + "y"
+    if len(low) > 4 and low.endswith("s") and not low.endswith("ss"):
+        return low[:-1]
+    return low
+
+
+def _clean_dish_query(raw: str) -> str | None:
+    cleaned = re.sub(r"\b(?:in|at|near)\s+(" + "|".join(_CITIES) + r")\b", "", raw, flags=re.IGNORECASE)
+    cleaned = _PRICE_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\b(?:less\s+spicy|not\s+spicy|low\s+spice|mild)\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bi\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = _ACTION_FILLER_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[^a-zA-Z0-9\s-]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!-")
+    if not cleaned:
+        return None
+    tokens = [_singularize_token(tok) for tok in cleaned.split()]
+    return " ".join(tokens) if tokens else None
+
+
+def _extract_restaurant_clause(text: str) -> tuple[str | None, bool, str]:
+    """Extract 'from/at <restaurant>' clause, returning (restaurant_query, is_this_restaurant, remainder)."""
+    m = _RESTAURANT_CLAUSE_RE.search(text)
+    if not m:
+        return None, False, text
+    raw_rest = re.sub(r"\s+", " ", m.group(1)).strip(" .,!?")
+    if not raw_rest:
+        return None, False, text
+    # Don't treat bare city names like "at Hyderabad" as a restaurant name
+    if raw_rest.lower() in _CITIES:
+        return None, False, text
+    remainder = (text[: m.start()] + " " + text[m.end() :]).strip()
+    if _THIS_RESTAURANT_RE.match(raw_rest):
+        return None, True, remainder
+    return raw_rest, False, remainder
 
 
 def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> ExtractedIntent:
@@ -106,7 +202,10 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
     if any(p in low for p in ("cheaper", "lower price", "less expensive", "affordable")):
         entities.relative_reference = text
         return ExtractedIntent(intent="cheaper_alternative", confidence=0.90, entities=entities)
-    if re.search(r"\bmake it\b", low) or (entities.quantity is not None and "add" not in low and "order" not in low):
+    if re.search(r"\bmake it\b", low) or (
+        entities.quantity is not None
+        and not any(v in low for v in ("add", "order", "get", "want", "give", "bring"))
+    ):
         entities.relative_reference = "last_dish"
         return ExtractedIntent(intent="quantity_modify", confidence=0.90, entities=entities)
 
@@ -114,29 +213,49 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
     if re.fullmatch(r"\s*(order|get|suggest|recommend)?\s*(something|anything)(\s+good|\s+nice|\s+tasty)?\s*[.!?]*\s*", low):
         return ExtractedIntent(intent="ambiguous", confidence=0.40, entities=entities)
 
-    # Candidate selection from preserved menu_candidates (e.g. "select 1", "option 2", "pick first")
+    # Candidate selection from preserved restaurant_candidates or menu_candidates
+    # Supports "select 1", "option 2", "pick first", "the first one", "2nd one", etc.
     sel_match = re.fullmatch(
-        r"\s*(?:select|pick|choose|option|#)\s*(\d+|first|second|third|fourth|fifth)(?:\s+one)?\s*[.!]*\s*",
+        r"\s*(?:(?:select|pick|choose|option|#)\s*(\d+|1st|2nd|3rd|4th|5th|first|second|third|fourth|fifth)(?:\s+one)?"
+        r"|(?:the\s+)?(1st|2nd|3rd|4th|5th|first|second|third|fourth|fifth)(?:\s+one)?)\s*[.!]*\s*",
         low,
     )
     if sel_match:
-        raw_idx = sel_match.group(1)
-        idx_map = {"first": "1", "second": "2", "third": "3", "fourth": "4", "fifth": "5"}
-        num = int(idx_map.get(raw_idx, raw_idx))
+        raw_idx = sel_match.group(1) or sel_match.group(2)
+        num = _ORDINAL_MAP.get(raw_idx) or int(raw_idx)
         if 1 <= num <= 50:
             entities.relative_reference = f"candidate:{num}"
             return ExtractedIntent(intent="dish_search", confidence=0.95, entities=entities)
 
-    # Dish add/search
+    # Direct dish ID (e.g. "Add D0076")
     dish_id_match = re.search(r"\b(D[0-9]{4})\b", text, re.IGNORECASE)
     if dish_id_match:
         entities.dish_query = dish_id_match.group(1).upper()
         return ExtractedIntent(intent="dish_search", confidence=0.95, entities=entities)
-    if any(p in low for p in ("add ", "biryani", "paneer", "dosa", "idli", "rice", "curry", "naan", "bhel")):
-        cleaned = re.sub(r"\b(?:in|at|near)\s+(" + "|".join(_CITIES) + r")\b", "", low)
-        cleaned = re.sub(r"\b(add|a|an|please|me|one|to cart|find|show)\b", "", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!")
-        entities.dish_query = cleaned or text
+
+    # Direct restaurant ID (e.g. "R076" or "show menu of R076")
+    rest_id_match = _RESTAURANT_ID_RE.search(text)
+    if rest_id_match:
+        entities.restaurant_query = rest_id_match.group(1).upper()
+        cleaned_rem = _clean_dish_query(_RESTAURANT_ID_RE.sub(" ", text))
+        if cleaned_rem and cleaned_rem not in ("menu", "restaurant"):
+            entities.dish_query = cleaned_rem
+        return ExtractedIntent(intent="dish_search", confidence=0.94, entities=entities)
+
+    # Explicit restaurant clause ("order biryani from tiffin express", "get me paneer tikka from this restaurant", etc.)
+    rest_query, is_this_rest, remainder = _extract_restaurant_clause(text)
+    if rest_query is not None or is_this_rest:
+        entities.restaurant_query = rest_query
+        if is_this_rest:
+            entities.relative_reference = "current_restaurant"
+        dish_part = _clean_dish_query(remainder)
+        if dish_part:
+            entities.dish_query = dish_part
+        return ExtractedIntent(intent="dish_search", confidence=0.92, entities=entities)
+
+    # Natural-language dish add/search (without explicit "from <restaurant>")
+    if any(p in low for p in ("add ",) + _DISH_KEYWORDS):
+        entities.dish_query = _clean_dish_query(text)
         return ExtractedIntent(intent="dish_search", confidence=0.85, entities=entities)
 
     # Restaurant discovery
@@ -171,6 +290,9 @@ def _build_intent_prompt(message: str, has_pending_confirmation: bool) -> str:
     return (
         "Classify this food-ordering user message into the strict ExtractedIntent JSON schema. "
         f"has_pending_confirmation={has_pending_confirmation}. "
+        "Separate restaurant_query from dish_query (e.g. 'order biryani from tiffin express' -> "
+        "intent='dish_search', dish_query='biryani', restaurant_query='tiffin express'). "
+        "Never put the entire raw sentence into dish_query. "
         "Never invent restaurant IDs, dish IDs, prices, order IDs, or confirmation tokens. "
         "Never authorize an order. "
         f"User message: {message!r}"

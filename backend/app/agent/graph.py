@@ -30,6 +30,213 @@ from app.services.profile_service import get_user_profile
 logger = logging.getLogger("twiggy_genie.agent")
 
 _DISH_ID_RE = re.compile(r"^D[0-9]{4}$")
+_RESTAURANT_ID_RE = re.compile(r"^R[0-9]{3}$")
+_DRINK_KEYWORDS = (
+    "drink",
+    "beverage",
+    "lassi",
+    "chaas",
+    "buttermilk",
+    "chai",
+    "tea",
+    "coffee",
+    "juice",
+    "shake",
+    "soda",
+    "cooler",
+    "lemonade",
+    "lime",
+    "water",
+    "mocktail",
+)
+
+
+def _normalize_text(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _singularize_word(word: str) -> str:
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _match_restaurant_candidates(items: list[dict[str, Any]], restaurant_query: str) -> list[dict[str, Any]]:
+    """Resolve matching restaurants strictly by ID or normalized name (never description)."""
+    q_raw = (restaurant_query or "").strip()
+    if not q_raw:
+        return []
+    if _RESTAURANT_ID_RE.match(q_raw.upper()):
+        target_id = q_raw.upper()
+        return [r for r in items if str(r.get("id") or "").upper() == target_id]
+
+    q_norm = _normalize_text(q_raw)
+    if not q_norm:
+        return []
+    q_tokens = set(q_norm.split())
+
+    exact = [r for r in items if _normalize_text(str(r.get("name") or "")) == q_norm]
+    if exact:
+        return exact
+
+    base_or_token: list[dict[str, Any]] = []
+    for r in items:
+        r_norm = _normalize_text(str(r.get("name") or ""))
+        r_base = re.sub(r"\s+\d+$", "", r_norm).strip()
+        r_tokens = set(r_norm.split())
+        if r_base == q_norm or q_tokens.issubset(r_tokens):
+            base_or_token.append(r)
+    return base_or_token
+
+
+def _is_restaurant_orderable(rest: dict[str, Any]) -> bool:
+    avail = rest.get("availability")
+    if isinstance(avail, dict) and "is_orderable" in avail:
+        return bool(avail["is_orderable"])
+    return bool(rest.get("is_open", True))
+
+
+def _filter_menu_dishes(
+    dishes: list[dict[str, Any]],
+    *,
+    dish_query: str | None,
+    max_price_inr: int | None = None,
+    spice_max: int | None = None,
+) -> list[dict[str, Any]]:
+    """Filter menu dishes while strictly preserving backend safety_status=='safe'."""
+    safe = [d for d in dishes if d.get("safety_status") == "safe"]
+    if max_price_inr is not None:
+        safe = [d for d in safe if int(d.get("price_inr") or 0) <= max_price_inr]
+    if spice_max is not None:
+        safe = [d for d in safe if int(d.get("spice_level") or 0) <= spice_max]
+
+    q_norm = _normalize_text(dish_query or "")
+    if not q_norm:
+        safe.sort(key=lambda d: (d.get("price_inr", 0), d.get("id", "")))
+        return safe
+
+    if q_norm == "spicy":
+        spicy = [d for d in safe if int(d.get("spice_level") or 0) >= 3]
+        spicy.sort(key=lambda d: (-int(d.get("spice_level") or 0), d.get("price_inr", 0), d.get("id", "")))
+        return spicy
+
+    if q_norm in ("drink", "beverage"):
+        drinks = [
+            d
+            for d in safe
+            if any(kw in _normalize_text(str(d.get("name") or "")) for kw in _DRINK_KEYWORDS)
+        ]
+        drinks.sort(key=lambda d: (d.get("price_inr", 0), d.get("id", "")))
+        return drinks
+
+    q_tokens = [_singularize_word(t) for t in q_norm.split()]
+    matched: list[dict[str, Any]] = []
+    for d in safe:
+        name_norm = _normalize_text(str(d.get("name") or ""))
+        name_tokens = {_singularize_word(t) for t in name_norm.split()}
+        if all((tok in name_tokens or tok in name_norm) for tok in q_tokens):
+            matched.append(d)
+    matched.sort(key=lambda d: (d.get("price_inr", 0), d.get("id", "")))
+    return matched
+
+
+def _browse_restaurant_menu(
+    state: GenieState,
+    rest: dict[str, Any],
+    *,
+    dish_query: str | None,
+    qty: int,
+    max_price_inr: int | None,
+    spice_max: int | None,
+    prior_trace: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Fetch and safely filter a resolved restaurant's menu without auto-adding."""
+    rest_id = str(rest["id"])
+    rest_name = str(rest.get("name") or rest_id)
+
+    if not _is_restaurant_orderable(rest):
+        return {
+            "selected_restaurant": rest,
+            "restaurant_candidates": [],
+            "menu_candidates": [],
+            "pending_dish_query": dish_query,
+            "pending_quantity": qty,
+            "pending_max_price_inr": None,
+            "pending_spice_max": None,
+            "workflow_status": "clarifying",
+            "requires_clarification": True,
+            "assistant_reply": (
+                f"{rest_name} ({rest_id}) is currently closed or unavailable for ordering. "
+                "Would you like me to search other open restaurants?"
+            ),
+            "tool_trace": prior_trace,
+        }
+
+    menu_args: dict[str, Any] = {"restaurant_id": rest_id}
+    if max_price_inr is not None:
+        menu_args["max_price_inr"] = max_price_inr
+    if spice_max is not None:
+        menu_args["spice_max"] = spice_max
+
+    m_data, trace, m_err = _safe_mcp_call({**state, "tool_trace": prior_trace}, "select_menu", "get_menu", menu_args)
+    if m_err:
+        return {"workflow_status": "error", "error": m_err, "assistant_reply": m_err["message"], "tool_trace": trace}
+
+    dishes = m_data.get("dishes") or []
+    matched = _filter_menu_dishes(
+        dishes,
+        dish_query=dish_query,
+        max_price_inr=max_price_inr,
+        spice_max=spice_max,
+    )
+
+    if not matched:
+        if dish_query:
+            msg = f"I couldn't find safe available dishes matching '{dish_query}' at {rest_name} ({rest_id}) for your profile."
+        else:
+            msg = f"I couldn't find safe available dishes at {rest_name} ({rest_id}) for your profile."
+        return {
+            "selected_restaurant": rest,
+            "restaurant_candidates": [],
+            "menu_candidates": [],
+            "pending_dish_query": None,
+            "pending_quantity": qty,
+            "pending_max_price_inr": None,
+            "pending_spice_max": None,
+            "workflow_status": "clarifying",
+            "requires_clarification": True,
+            "assistant_reply": msg,
+            "tool_trace": trace,
+        }
+
+    top_candidates = matched[:5]
+    lines = [
+        f"{idx}. {d['id']}: {d['name']} (Rs. {d['price_inr']}, spice {d['spice_level']})"
+        for idx, d in enumerate(top_candidates, start=1)
+    ]
+    label = f" matching '{dish_query}'" if dish_query else ""
+    qty_note = f" (qty {qty})" if qty > 1 else ""
+    return {
+        "selected_restaurant": rest,
+        "restaurant_candidates": [],
+        "menu_candidates": top_candidates,
+        "pending_dish_query": dish_query,
+        "pending_quantity": qty,
+        "pending_max_price_inr": max_price_inr,
+        "pending_spice_max": spice_max,
+        "workflow_status": "clarifying",
+        "requires_clarification": True,
+        "clarification_question": "Which dish would you like to add? Reply with 'select <number>', 'the first one', or 'Add <Dxxxx>'.",
+        "assistant_reply": (
+            f"I found eligible dishes{label} at {rest_name} ({rest_id}){qty_note}:\n"
+            + "\n".join(lines)
+            + "\nWhich one would you like to add? (Reply e.g. 'select 1')"
+        ),
+        "tool_trace": trace,
+    }
 
 # Independent deterministic order-confirmation allowlists (LLM intent is NEVER authorization proof).
 _EXPLICIT_CONFIRM_PHRASES: frozenset[str] = frozenset(
@@ -254,24 +461,58 @@ def node_discover_restaurants(state: GenieState) -> dict[str, Any]:
 
 def node_select_menu(state: GenieState) -> dict[str, Any]:
     entities = state.get("entities") or {}
-    dish_query = (entities.get("dish_query") or "").strip()
+    dish_query = (entities.get("dish_query") or "").strip() or None
+    rest_query = (entities.get("restaurant_query") or "").strip() or None
     rel_ref = entities.get("relative_reference") or ""
-    qty = entities.get("quantity") or 1
+    qty = int(entities.get("quantity") or 0) or None
+    max_price_inr = entities.get("max_price_inr")
+    spice_max = entities.get("spice_max")
 
-    # 1. Explicit candidate selection from preserved menu_candidates (e.g., "select 1")
+    # 1. Explicit candidate selection from preserved restaurant_candidates or menu_candidates
     if rel_ref.startswith("candidate:"):
-        candidates = state.get("menu_candidates") or []
         idx = int(rel_ref.split(":", 1)[1]) - 1
-        if idx < 0 or idx >= len(candidates):
+        rest_candidates = state.get("restaurant_candidates") or []
+        menu_candidates = state.get("menu_candidates") or []
+
+        # If we were waiting for the user to choose among multiple restaurants
+        if rest_candidates and not menu_candidates:
+            if idx < 0 or idx >= len(rest_candidates):
+                return {
+                    "workflow_status": "clarifying",
+                    "requires_clarification": True,
+                    "assistant_reply": "Please choose a valid restaurant number from the displayed options.",
+                    "tool_trace": _record_trace(state, node="select_menu", outcome="ok"),
+                }
+            chosen_rest = rest_candidates[idx]
+            carried_dish = dish_query or state.get("pending_dish_query")
+            carried_qty = qty or int(state.get("pending_quantity") or 1)
+            carried_max_price = (
+                max_price_inr if max_price_inr is not None else state.get("pending_max_price_inr")
+            )
+            carried_spice_max = (
+                spice_max if spice_max is not None else state.get("pending_spice_max")
+            )
+            return _browse_restaurant_menu(
+                state,
+                chosen_rest,
+                dish_query=carried_dish,
+                qty=carried_qty,
+                max_price_inr=carried_max_price,
+                spice_max=carried_spice_max,
+                prior_trace=_record_trace(state, node="select_menu", outcome="ok"),
+            )
+
+        if idx < 0 or idx >= len(menu_candidates):
             return {
                 "workflow_status": "clarifying",
                 "requires_clarification": True,
                 "assistant_reply": "Please choose a valid dish number from the displayed options.",
                 "tool_trace": _record_trace(state, node="select_menu", outcome="ok"),
             }
-        chosen = candidates[idx]
+        chosen = menu_candidates[idx]
+        add_qty = qty or int(state.get("pending_quantity") or 1)
         add_data, trace, add_err = _safe_mcp_call(
-            state, "select_menu", "add_to_cart", {"dish_id": chosen["id"], "quantity": qty}
+            state, "select_menu", "add_to_cart", {"dish_id": chosen["id"], "quantity": add_qty}
         )
         if add_err:
             return {"workflow_status": "error", "error": add_err, "assistant_reply": add_err["message"], "tool_trace": trace}
@@ -279,19 +520,24 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
             "selected_dishes": [chosen],
             "cart_snapshot": add_data,
             "cart_version": add_data.get("version"),
+            "pending_quantity": None,
+            "pending_dish_query": None,
+            "pending_max_price_inr": None,
+            "pending_spice_max": None,
             "workflow_status": "cart_updated",
             "assistant_reply": (
-                f"Added {chosen['name']} ({chosen['id']}, qty {qty}) to your cart. "
+                f"Added {chosen['name']} ({chosen['id']}, qty {add_qty}) to your cart. "
                 f"Cart v{add_data.get('version')} total: Rs. {add_data.get('grand_total_inr')}."
             ),
             "tool_trace": trace,
         }
 
     # 2. Direct dish ID (e.g., "Add D0076") -> add directly via MCP (backend enforces all guardrails)
-    if _DISH_ID_RE.match(dish_query.upper()):
+    if dish_query and _DISH_ID_RE.match(dish_query.upper()):
         dish_id = dish_query.upper()
+        add_qty = qty or 1
         add_data, trace, err = _safe_mcp_call(
-            state, "select_menu", "add_to_cart", {"dish_id": dish_id, "quantity": qty}
+            state, "select_menu", "add_to_cart", {"dish_id": dish_id, "quantity": add_qty}
         )
         if err:
             return {"workflow_status": "error", "error": err, "assistant_reply": err["message"], "tool_trace": trace}
@@ -300,22 +546,130 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
             "cart_snapshot": add_data,
             "cart_version": add_data.get("version"),
             "selected_dishes": items,
+            "pending_quantity": None,
+            "pending_dish_query": None,
+            "pending_max_price_inr": None,
+            "pending_spice_max": None,
             "workflow_status": "cart_updated",
             "assistant_reply": (
-                f"Added {dish_id} (qty {qty}) to your cart. "
+                f"Added {dish_id} (qty {add_qty}) to your cart. "
                 f"Cart v{add_data.get('version')} total: Rs. {add_data.get('grand_total_inr')}."
             ),
             "tool_trace": trace,
         }
 
-    # 3. Natural-language dish search -> SHOW eligible candidates, DO NOT auto-add!
-    search_args: dict[str, Any] = {"query": dish_query, "only_open": True, "page_size": 5}
+    # 3. Explicitly named restaurant -> resolve restaurant FIRST via search_restaurants, then get_menu
+    if rest_query:
+        has_rest_cands = bool(state.get("restaurant_candidates"))
+        effective_dish = dish_query or (state.get("pending_dish_query") if has_rest_cands else None)
+        effective_qty = qty or (int(state.get("pending_quantity") or 1) if has_rest_cands else 1)
+        effective_max_price = (
+            max_price_inr
+            if max_price_inr is not None
+            else (state.get("pending_max_price_inr") if has_rest_cands else None)
+        )
+        effective_spice_max = (
+            spice_max
+            if spice_max is not None
+            else (state.get("pending_spice_max") if has_rest_cands else None)
+        )
+        search_args: dict[str, Any] = {
+            "query": rest_query,
+            "only_open": False,
+            "page_size": 20,
+        }
+        if entities.get("city"):
+            search_args["city"] = entities["city"]
+
+        # If user supplied an exact restaurant ID like R076, search without query filter
+        if _RESTAURANT_ID_RE.match(rest_query.upper()):
+            search_args.pop("query", None)
+            search_args["page_size"] = 50
+
+        s_data, trace, err = _safe_mcp_call(state, "select_menu", "search_restaurants", search_args)
+        if err:
+            return {"workflow_status": "error", "error": err, "assistant_reply": err["message"], "tool_trace": trace}
+
+        all_items = s_data.get("items") or []
+        matched_rests = _match_restaurant_candidates(all_items, rest_query)
+
+        if not matched_rests:
+            return {
+                "restaurant_candidates": [],
+                "menu_candidates": [],
+                "pending_dish_query": effective_dish,
+                "pending_quantity": effective_qty,
+                "pending_max_price_inr": None,
+                "pending_spice_max": None,
+                "workflow_status": "clarifying",
+                "requires_clarification": True,
+                "assistant_reply": (
+                    f"I couldn't find safe available dishes at a restaurant matching '{rest_query}' "
+                    "for your profile. Please check the name or city, or it may have no dishes matching your dietary/allergen restrictions."
+                ),
+                "tool_trace": trace,
+            }
+
+        if len(matched_rests) > 1:
+            top_rests = matched_rests[:5]
+            lines = []
+            for idx, r in enumerate(top_rests, start=1):
+                status_tag = "open" if _is_restaurant_orderable(r) else "closed"
+                lines.append(
+                    f"{idx}. {r['id']}: {r['name']} ({r['cuisine']}, {r['city']}, {status_tag}, rating {r['rating']})"
+                )
+            return {
+                "restaurant_candidates": top_rests,
+                "menu_candidates": [],
+                "pending_dish_query": effective_dish,
+                "pending_quantity": effective_qty,
+                "pending_max_price_inr": effective_max_price,
+                "pending_spice_max": effective_spice_max,
+                "workflow_status": "clarifying",
+                "requires_clarification": True,
+                "clarification_question": "Multiple restaurants matched. Which one would you like to order from? Reply with 'select <number>'.",
+                "assistant_reply": (
+                    f"I found multiple restaurants matching '{rest_query}':\n"
+                    + "\n".join(lines)
+                    + "\nWhich one would you like to choose? (Reply e.g. 'select 1')"
+                ),
+                "tool_trace": trace,
+            }
+
+        # Exactly one unambiguous match -> check availability & call get_menu
+        return _browse_restaurant_menu(
+            state,
+            matched_rests[0],
+            dish_query=effective_dish,
+            qty=effective_qty,
+            max_price_inr=effective_max_price,
+            spice_max=effective_spice_max,
+            prior_trace=trace,
+        )
+
+    # 4. "this restaurant" or follow-up dish query (e.g. "add a drink") with preserved selected_restaurant
+    selected_rest = state.get("selected_restaurant")
+    if selected_rest and (rel_ref == "current_restaurant" or (not entities.get("city") and dish_query)):
+        return _browse_restaurant_menu(
+            state,
+            selected_rest,
+            dish_query=dish_query,
+            qty=qty or 1,
+            max_price_inr=max_price_inr,
+            spice_max=spice_max,
+            prior_trace=_record_trace(state, node="select_menu", outcome="ok"),
+        )
+
+    # 5. General natural-language dish search across open restaurants -> SHOW candidates, DO NOT auto-add
+    search_args = {"only_open": True, "page_size": 5}
+    if dish_query:
+        search_args["query"] = dish_query
     if entities.get("city"):
         search_args["city"] = entities["city"]
-    if entities.get("max_price_inr"):
-        search_args["max_price_inr"] = entities["max_price_inr"]
-    if entities.get("spice_max") is not None:
-        search_args["spice_max"] = entities["spice_max"]
+    if max_price_inr:
+        search_args["max_price_inr"] = max_price_inr
+    if spice_max is not None:
+        search_args["spice_max"] = spice_max
 
     s_data, trace, err = _safe_mcp_call(state, "select_menu", "search_restaurants", search_args)
     if err:
@@ -330,9 +684,12 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
 
     if not safe_dishes:
         return {
+            "menu_candidates": [],
+            "pending_max_price_inr": None,
+            "pending_spice_max": None,
             "workflow_status": "clarifying",
             "requires_clarification": True,
-            "assistant_reply": f"I couldn't find safe available dishes matching '{dish_query}' for your profile.",
+            "assistant_reply": f"I couldn't find safe available dishes matching '{dish_query or ''}' for your profile.",
             "tool_trace": trace,
         }
 
@@ -343,6 +700,11 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
     ]
     return {
         "menu_candidates": top_candidates,
+        "restaurant_candidates": [],
+        "pending_dish_query": dish_query,
+        "pending_quantity": qty or 1,
+        "pending_max_price_inr": max_price_inr,
+        "pending_spice_max": spice_max,
         "workflow_status": "clarifying",
         "requires_clarification": True,
         "clarification_question": "Which dish would you like to add? Reply with 'select <number>' or 'Add <Dxxxx>'.",
