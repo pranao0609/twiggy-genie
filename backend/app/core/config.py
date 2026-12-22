@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     simulator_preparing_to_out_for_delivery_seconds: int = Field(default=30, ge=1, le=3600)
     simulator_out_for_delivery_to_delivered_seconds: int = Field(default=30, ge=1, le=3600)
     simulator_batch_limit: int = Field(default=50, ge=1, le=500)
+    mcp_allowed_hosts: str = Field(default="localhost,localhost:*,127.0.0.1,127.0.0.1:*,testserver")
+
+    @property
+    def mcp_allowed_hosts_list(self) -> list[str]:
+        return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
 
     # Multi-worker safe PostgreSQL rate limiting for public auth/eval endpoints
     rate_limit_enabled: bool = Field(default=True)

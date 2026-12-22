@@ -137,6 +137,7 @@ class OrderSummaryResponse(BaseModel):
     grand_total_inr: int = Field(gt=0)
     eta_minutes: int = Field(gt=0)
     delivery_city: str
+    delivery_address_snapshot: str | None = None
     location_source: str
     high_value_approved: bool
     cancelled_reason: str | None = None

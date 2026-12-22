@@ -580,13 +580,14 @@ def test_remediation_gaps_boundary_snapshot_budget_clear_sse_rollback_and_concur
         db_session.commit()
 
     # 6. True concurrent simultaneous place_order across TWO independent DB sessions
+    user_id = user.id
     _add_d76(client, headers, qty=1)
     p_race = client.post("/api/orders/preview", headers=headers).json()
     session_factory = sessionmaker(bind=db_session.get_bind(), expire_on_commit=False)
 
     def _attempt_place(idem_key: str) -> str:
         with session_factory() as s:
-            u = s.get(User, user.id)
+            u = s.get(User, user_id)
             try:
                 place_order(
                     s,
@@ -605,16 +606,17 @@ def test_remediation_gaps_boundary_snapshot_budget_clear_sse_rollback_and_concur
     assert outcomes == ["CONFIRMATION_ALREADY_USED", "CREATED"]
 
     # 7. Concurrent cancel vs simulator race across TWO independent DB sessions
-    race_order = db_session.query(Order).filter_by(user_id=user.id, idempotency_key="race-key-1").one_or_none()
+    race_order = db_session.query(Order).filter_by(user_id=user_id, idempotency_key="race-key-1").one_or_none()
     if race_order is None:
-        race_order = db_session.query(Order).filter_by(user_id=user.id, idempotency_key="race-key-2").one()
+        race_order = db_session.query(Order).filter_by(user_id=user_id, idempotency_key="race-key-2").one()
+    race_order_id = race_order.id
     due_time = datetime.now(UTC) + timedelta(minutes=5)
 
     def _race_cancel() -> str:
         with session_factory() as s:
-            u = s.get(User, user.id)
+            u = s.get(User, user_id)
             try:
-                cancel_order(s, u, race_order.id, reason="Race cancel", now=due_time)
+                cancel_order(s, u, race_order_id, reason="Race cancel", now=due_time)
                 return "CANCELLED"
             except AppError as exc:
                 return exc.code

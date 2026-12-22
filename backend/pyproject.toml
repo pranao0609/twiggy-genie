@@ -18,6 +18,8 @@ dependencies = [
     "email-validator>=2.2.0,<3.0.0",
     "argon2-cffi>=23.1.0,<26.0.0",
     "PyJWT>=2.9.0,<3.0.0",
+    # Pinned to exact verified version because StrictFastMCP overrides FastMCP.call_tool / list_tools.
+    "mcp==1.30.0",
 ]
 
 [project.optional-dependencies]
