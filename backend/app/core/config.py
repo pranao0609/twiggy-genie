@@ -54,6 +54,18 @@ class Settings(BaseSettings):
     def mcp_allowed_hosts_list(self) -> list[str]:
         return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
 
+    # Stage 12 LangGraph Genie Agent settings (Groq only; no hardcoded API keys)
+    llm_provider: str = Field(default="groq")
+    llm_model: str = Field(default="openai/gpt-oss-120b")
+    groq_api_key: str | None = Field(default=None)
+    llm_base_url: str = Field(default="https://api.groq.com/openai/v1")
+    llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    llm_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
+    agent_max_context_messages: int = Field(default=20, ge=1, le=100)
+    mcp_endpoint_url: str = Field(default="http://127.0.0.1:8000/mcp/")
+    mcp_request_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
+
     # Multi-worker safe PostgreSQL rate limiting for public auth/eval endpoints
     rate_limit_enabled: bool = Field(default=True)
     rate_limit_signup_per_min: int = Field(default=20, ge=1, le=10000)

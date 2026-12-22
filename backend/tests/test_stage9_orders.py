@@ -402,7 +402,12 @@ def test_cancellation_rules_and_simulator_lifecycle_and_recovery(
 
     # No duplicate status events & delivered order never advances again
     assert advance_due_orders(db_session, now=t4 + timedelta(minutes=10)) == []
-    events = db_session.query(OrderStatusEvent).filter_by(order_id=o2.order_id).all()
+    events = (
+        db_session.query(OrderStatusEvent)
+        .filter_by(order_id=o2.order_id)
+        .order_by(OrderStatusEvent.id.asc())
+        .all()
+    )
     assert [e.to_status for e in events] == [
         OrderStatus.PLACED,
         OrderStatus.ACCEPTED,

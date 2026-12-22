@@ -20,6 +20,7 @@ dependencies = [
     "PyJWT>=2.9.0,<3.0.0",
     # Pinned to exact verified version because StrictFastMCP overrides FastMCP.call_tool / list_tools.
     "mcp==1.30.0",
+    "langgraph>=0.3.0,<1.0.0",
 ]
 
 [project.optional-dependencies]
