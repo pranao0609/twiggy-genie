@@ -1,7 +1,13 @@
-# Environment secrets
+# Environment secrets and credentials
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*secrets*.json
 
 # Python
 .venv/
@@ -11,6 +17,9 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+*.egg-info/
+.coverage
+htmlcov/
 
 # Node.js
 node_modules/
@@ -18,11 +27,20 @@ node_modules/
 dist/
 build/
 
-# Database
+# Local databases and logs
 *.db
+*.sqlite
 *.sqlite3
+*.log
+logs/
+pgdata*/
+
+# Generated artifacts
+tmp/
+artifacts/
 
 # IDE and OS
 .idea/
+.vscode/
 .DS_Store
 Thumbs.db
