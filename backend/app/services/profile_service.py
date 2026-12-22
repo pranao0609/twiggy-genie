@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.constants import CITY_CENTROIDS
 from app.core.errors import AppError
 from app.db.models import Address, User, UserProfile
+from app.policy.authorization_policy import assert_address_owner
 from app.schemas.profile import (
     AddressCreateRequest,
     AddressResponse,
@@ -85,12 +86,12 @@ def update_user_profile(db: Session, user: User, payload: ProfileUpdateRequest) 
             profile.default_address_id = None
         else:
             addr = db.scalar(select(Address).where(Address.id == payload.default_address_id))
-            if addr is None or addr.user_id != user.id:
-                raise AppError(
-                    "FORBIDDEN",
-                    "default_address_id must reference an address owned by the authenticated user.",
-                    status_code=403,
-                )
+            assert_address_owner(
+                addr,
+                user,
+                message="default_address_id must reference an address owned by the authenticated user.",
+            )
+            assert addr is not None
             if "city" in fields_set and payload.city is not None and payload.city != addr.city:
                 raise AppError(
                     "CITY_MISMATCH",
