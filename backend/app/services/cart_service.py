@@ -20,6 +20,7 @@ from app.db.models import (
     User,
     UserProfile,
 )
+from app.policy.dietary_policy import assert_dietary_compatibility
 from app.policy.safety import EMPTY_ALLERGEN_NOTE, evaluate_dish_safety
 from app.schemas.cart import (
     AddCartItemRequest,
@@ -401,6 +402,14 @@ def update_cart_item_quantity(
         if rest is None:
             raise AppError("RESTAURANT_NOT_FOUND", f"Restaurant {dish.restaurant_id!r} not found.", status_code=404)
         _enforce_restaurant_orderable_and_city(rest, profile)
+        # Re-evaluate dietary compatibility against the user's current profile on PATCH.
+        assert_dietary_compatibility(
+            veg_type=dish.veg_type,
+            jain_friendly=dish.jain_friendly,
+            profile_diet=profile.diet,
+            dish_id=dish.id,
+            dish_name=dish.name,
+        )
         item.quantity = payload.quantity
         # Explicitly modified item refreshes its snapshot; untouched items keep original snapshots.
         item.unit_price_snapshot_inr = int(dish.price_inr)

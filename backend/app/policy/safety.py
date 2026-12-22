@@ -8,6 +8,15 @@ from typing import Literal
 
 from app.core.allergens import normalize_allergens
 from app.core.constants import DishVegType, ProfileDiet
+from app.policy.dietary_policy import (
+    allowed_veg_types_for_diet as allowed_veg_types_for_diet,
+)
+from app.policy.dietary_policy import (
+    dish_matches_profile_diet as dish_matches_profile_diet,
+)
+from app.policy.dietary_policy import (
+    evaluate_dietary_compatibility,
+)
 
 FISH_NAME_RE = re.compile(r"\b(fish|salmon|tuna|surmai|pomfret|rohu|hilsa)\b", re.IGNORECASE)
 BHEL_PURI_RE = re.compile(r"\bbhel puri\b", re.IGNORECASE)
@@ -24,24 +33,6 @@ class DishSafetyEvaluation:
     allergen_metadata_note: str | None
     safety_status: SafetyStatus
     safety_reasons: list[str]
-
-
-def allowed_veg_types_for_diet(diet: ProfileDiet) -> set[DishVegType]:
-    """Map ProfileDiet enum to allowed dataset DishVegType values."""
-    if diet == ProfileDiet.VEG or diet == ProfileDiet.JAIN:
-        return {DishVegType.VEG}
-    if diet == ProfileDiet.EGGETARIAN:
-        return {DishVegType.VEG, DishVegType.EGG}
-    return {DishVegType.VEG, DishVegType.EGG, DishVegType.NONVEG}
-
-
-def dish_matches_profile_diet(veg_type: DishVegType, jain_friendly: bool, diet: ProfileDiet) -> bool:
-    """Strictly check dish compatibility with user ProfileDiet (never infer Jain from name)."""
-    if veg_type not in allowed_veg_types_for_diet(diet):
-        return False
-    if diet == ProfileDiet.JAIN and not jain_friendly:
-        return False
-    return True
 
 
 def evaluate_dish_safety(
@@ -67,8 +58,13 @@ def evaluate_dish_safety(
     blocked_reasons: list[str] = []
     uncertain_reasons: list[str] = []
 
-    if profile_diet is not None and not dish_matches_profile_diet(veg_type, jain_friendly, profile_diet):
-        blocked_reasons.append(f"diet_violation:{profile_diet.value}")
+    diet_eval = evaluate_dietary_compatibility(
+        veg_type=veg_type,
+        jain_friendly=jain_friendly,
+        profile_diet=profile_diet,
+    )
+    if not diet_eval.allowed and diet_eval.reason is not None:
+        blocked_reasons.append(diet_eval.reason)
 
     overlap = sorted(normalized_excluded.intersection(normalized_dish_allergens))
     for allergen in overlap:
