@@ -62,6 +62,14 @@ class RestaurantListItem(BaseModel):
     eta_minutes: int | None = None
     distance_km: float | None = None
     location_source: LocationSource | None = None
+    within_profile_budget: bool | None = Field(
+        default=None,
+        description=(
+            "True if at least one matching dish is <= authenticated user's profile.budget_inr; "
+            "False if matching dishes exist and none fit within budget; "
+            "null when anonymous, no profile budget is set, or no matching dishes exist."
+        ),
+    )
     matching_dishes: list[DishResponse] = Field(default_factory=list)
 
 

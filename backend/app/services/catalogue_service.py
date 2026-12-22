@@ -301,6 +301,11 @@ def list_restaurants(
                 prep_for_eta = 15
             eta_minutes, distance_km, _ = calculate_eta(rest.lat, rest.lng, origin[0], origin[1], prep_for_eta)
 
+        # Soft budget-awareness metadata (never hard-filters or overrides explicit price params).
+        within_profile_budget: bool | None = None
+        if profile is not None and profile.budget_inr is not None and matching_dishes:
+            within_profile_budget = min(d.price_inr for d in matching_dishes) <= profile.budget_inr
+
         item = RestaurantListItem(
             id=rest.id,
             name=rest.name,
@@ -316,6 +321,7 @@ def list_restaurants(
             eta_minutes=eta_minutes,
             distance_km=distance_km,
             location_source=location_source,
+            within_profile_budget=within_profile_budget,
             matching_dishes=matching_dishes,
         )
 

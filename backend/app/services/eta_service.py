@@ -10,8 +10,18 @@ URBAN_SPEED_KMH = 22.0
 MIN_TRAVEL_MINUTES = 5.0
 
 
+def _validate_coordinates(lat: float, lng: float, label: str) -> None:
+    """Validate that a WGS84 coordinate pair is finite and within valid bounds."""
+    if not math.isfinite(lat) or not (-90.0 <= lat <= 90.0):
+        raise ValueError(f"{label} latitude must be finite and within [-90, 90], got {lat!r}.")
+    if not math.isfinite(lng) or not (-180.0 <= lng <= 180.0):
+        raise ValueError(f"{label} longitude must be finite and within [-180, 180], got {lng!r}.")
+
+
 def haversine_distance_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """Compute great-circle distance in kilometers between two WGS84 coordinates."""
+    _validate_coordinates(lat1, lng1, "origin")
+    _validate_coordinates(lat2, lng2, "destination")
     phi1 = math.radians(lat1)
     phi2 = math.radians(lat2)
     d_phi = math.radians(lat2 - lat1)
