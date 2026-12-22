@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import get_current_auth
 from app.core.config import get_settings
+from app.db.models import User
 from app.db.session import get_db
 from app.schemas.auth import (
     AuthProfileSummary,
@@ -14,8 +17,12 @@ from app.schemas.auth import (
     LoginRequest,
     SignupRequest,
 )
-from app.services.auth_service import login_user, signup_user
+from app.services.auth_service import login_user, revoke_token, signup_user
 from app.services.rate_limit import enforce_rate_limit
+
+
+class LogoutResponse(BaseModel):
+    status: str
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -55,3 +62,16 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     trace_id = getattr(request.state, "trace_id", None)
     token, user, profile = login_user(db, payload, trace_id=trace_id)
     return _to_auth_response(token, user, profile)
+
+
+@router.post("/logout", response_model=LogoutResponse)
+def logout(
+    request: Request,
+    auth: tuple[User, dict] = Depends(get_current_auth),
+    db: Session = Depends(get_db),
+) -> LogoutResponse:
+    """Revoke the caller's current Bearer JWT server-side using its jti."""
+    user, claims = auth
+    trace_id = getattr(request.state, "trace_id", None)
+    revoke_token(db, user, claims, trace_id=trace_id)
+    return LogoutResponse(status="logged_out")

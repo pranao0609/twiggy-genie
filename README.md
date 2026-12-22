@@ -13,7 +13,7 @@ twiggy-genie/
 ├── frontend/               # Next.js 15 App Router frontend (independent package.json)
 ├── backend/                # FastAPI modular monolith backend (independent pyproject.toml)
 │   ├── app/                # api, auth, core, db, schemas, services
-│   ├── alembic/            # Alembic migrations (0001 -> 0002 -> 0003)
+│   ├── alembic/            # Alembic migrations (0001 -> 0002 -> 0003 -> 0004)
 │   ├── scripts/            # audit_dataset.py (read-only), seed_dataset.py (idempotent)
 │   ├── tests/              # Pytest suite strictly isolated to *_test PostgreSQL DB
 │   ├── data/
@@ -175,7 +175,9 @@ Supported profile `diet` values: `veg`, `jain`, `eggetarian`, `nonveg` (kept dis
 
 - Never commit `backend/.env`, `frontend/.env.local`, private keys, credentials, or local database files.
 - Never place secrets in `NEXT_PUBLIC_*` environment variables.
-- Passwords are hashed with Argon2id; JWTs require `sub`, `exp`, and `iat`.
+- Passwords are hashed with Argon2id; JWTs require `sub`, `exp`, `iat`, and `jti`.
+- Server-side logout (`POST /api/auth/logout`) revokes JWT `jti` identifiers in PostgreSQL (`revoked_tokens`); raw access tokens are never stored.
+- Allergen normalization maps common plural forms and aliases (e.g., `peanuts` → `peanut`, `tree nuts` → `tree_nut`) consistently across signup, profile updates, and `POST /api/eval/token`.
 - Public auth and eval-token endpoints use PostgreSQL-backed multi-worker safe rate limiting (`rate_limit_buckets`) and `MAX_EVAL_USERS` capping.
 - Structured JSON logs redact `password`, `token`, `secret`, `authorization`, `api_key`, `confirmation_id`, and `Bearer ...` headers.
 - Restaurant `description` text contains 8 known prompt-injection payloads and must remain excluded from model-facing MCP outputs in Stage 4+.

@@ -65,5 +65,5 @@ def decode_access_token(token: str) -> dict[str, Any]:
         token,
         settings.jwt_secret_key,
         algorithms=[settings.jwt_algorithm],
-        options={"require": ["sub", "exp", "iat"]},
+        options={"require": ["sub", "exp", "iat", "jti"]},
     )

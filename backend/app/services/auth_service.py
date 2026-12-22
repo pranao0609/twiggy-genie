@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
+from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,7 +18,7 @@ from app.auth.security import (
     verify_password,
 )
 from app.core.errors import AppError
-from app.db.models import Address, AuditLog, User, UserProfile
+from app.db.models import Address, AuditLog, RevokedToken, User, UserProfile
 from app.schemas.auth import EvalTokenRequest, LoginRequest, SignupRequest
 from app.services.rate_limit import enforce_eval_user_cap
 
@@ -194,3 +197,39 @@ def mint_eval_token(db: Session, payload: EvalTokenRequest, *, trace_id: str | N
     db.commit()
 
     return create_access_token(user.id, is_eval_user=True)
+
+
+def revoke_token(
+    db: Session,
+    user: User,
+    claims: dict[str, Any],
+    *,
+    trace_id: str | None = None,
+) -> None:
+    """Revoke the current JWT by storing its jti (never the raw access token).
+
+    Also performs opportunistic cleanup of already-expired revocation entries.
+    """
+    jti = str(claims["jti"]).strip()
+    expires_at = datetime.fromtimestamp(int(claims["exp"]), tz=UTC)
+    now = datetime.now(UTC)
+
+    stmt = (
+        pg_insert(RevokedToken)
+        .values(jti=jti, user_id=user.id, expires_at=expires_at)
+        .on_conflict_do_nothing(index_elements=[RevokedToken.jti])
+    )
+    db.execute(stmt)
+    db.execute(delete(RevokedToken).where(RevokedToken.expires_at < now))
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            action="auth.logout",
+            resource_type="token",
+            resource_id=jti,
+            outcome="allow",
+            metadata_={"is_eval_user": user.is_eval_user},
+            trace_id=trace_id,
+        )
+    )
+    db.commit()

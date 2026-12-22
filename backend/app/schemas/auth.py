@@ -6,20 +6,13 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from app.core.allergens import normalize_allergens
 from app.core.constants import ProfileDiet, normalize_city
 
 
 def _normalize_allergens(value: list[str]) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for item in value:
-        cleaned = item.strip().lower()
-        if not cleaned:
-            raise ValueError("Allergen entries must not be empty.")
-        if cleaned not in seen:
-            seen.add(cleaned)
-            result.append(cleaned)
-    return result
+    """Delegate to shared canonical allergen normalizer."""
+    return normalize_allergens(value)
 
 
 class SignupAddressInput(BaseModel):

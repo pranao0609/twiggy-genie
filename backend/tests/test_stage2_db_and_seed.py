@@ -26,6 +26,7 @@ EXPECTED_TABLES = {
     "user_preferences",
     "audit_logs",
     "rate_limit_buckets",
+    "revoked_tokens",
 }
 
 

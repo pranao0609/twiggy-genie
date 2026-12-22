@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import jwt
 from fastapi import Depends
@@ -12,32 +13,51 @@ from sqlalchemy.orm import Session
 
 from app.auth.security import decode_access_token
 from app.core.errors import AppError
-from app.db.models import User
+from app.db.models import RevokedToken, User
 from app.db.session import get_db
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
-    db: Session = Depends(get_db),
-) -> User:
-    """Authenticate request using Authorization: Bearer <jwt>.
+def authenticate_bearer_token(token: str, db: Session) -> tuple[User, dict[str, Any]]:
+    """Verify a raw Bearer JWT, check revocation store, and return (User, claims).
 
-    Never accepts caller-supplied user_id as authentication authority.
+    Designed for reuse by both FastAPI REST dependencies and future /mcp Streamable
+    HTTP middleware without trusting caller-supplied user IDs.
     """
-    if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
-        raise AppError("UNAUTHORIZED", "Missing or invalid Authorization Bearer token.", status_code=401)
-
     try:
-        claims = decode_access_token(credentials.credentials)
+        claims = decode_access_token(token)
         user_id = uuid.UUID(str(claims["sub"]))
+        jti = str(claims["jti"]).strip()
+        if not jti or len(jti) > 32:
+            raise ValueError("Invalid token jti claim.")
     except jwt.ExpiredSignatureError as exc:
         raise AppError("UNAUTHORIZED", "Access token has expired.", status_code=401) from exc
     except (jwt.PyJWTError, ValueError, KeyError) as exc:
         raise AppError("UNAUTHORIZED", "Invalid access token.", status_code=401) from exc
 
+    revoked = db.scalar(select(RevokedToken.jti).where(RevokedToken.jti == jti))
+    if revoked is not None:
+        raise AppError("UNAUTHORIZED", "Access token has been revoked.", status_code=401)
+
     user = db.scalar(select(User).where(User.id == user_id, User.is_active.is_(True)))
     if user is None:
         raise AppError("UNAUTHORIZED", "Authenticated user account not found or inactive.", status_code=401)
-    return user
+    return user, claims
+
+
+def get_current_auth(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    db: Session = Depends(get_db),
+) -> tuple[User, dict[str, Any]]:
+    """Authenticate request using Authorization: Bearer <jwt> and return (User, claims)."""
+    if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
+        raise AppError("UNAUTHORIZED", "Missing or invalid Authorization Bearer token.", status_code=401)
+    return authenticate_bearer_token(credentials.credentials, db)
+
+
+def get_current_user(
+    auth: tuple[User, dict[str, Any]] = Depends(get_current_auth),
+) -> User:
+    """Authenticate request and return only the User ORM instance."""
+    return auth[0]

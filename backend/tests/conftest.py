@@ -148,6 +148,7 @@ def cleanup_test_tables(migrated_seeded_db: str, test_engine) -> Generator[None,
     yield
     validate_test_database_url(TEST_DATABASE_URL, _ORIGINAL_APP_DATABASE_URL)
     with test_engine.begin() as conn:
+        conn.execute(text("DELETE FROM revoked_tokens"))
         conn.execute(text("DELETE FROM rate_limit_buckets"))
         conn.execute(text("DELETE FROM audit_logs"))
         conn.execute(text("DELETE FROM users"))
