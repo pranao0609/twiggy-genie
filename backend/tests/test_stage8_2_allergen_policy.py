@@ -288,10 +288,15 @@ def test_cart_patch_rechecks_allergens_and_rolls_back(client: TestClient, db_ses
         assert d3_row.quantity == 1
         assert d3_row.unit_price_snapshot_inr == d3_orig_price
 
-        # 5. Compatible dish D0010 (listed allergens without tree_nut) CAN still be PATCHed
+        # 5. Under the Stage 8.6 full-cart invariant, PATCHing D0010 is blocked while
+        # incompatible D0003 remains in the cart. Removing D0003 allows PATCHing D0010.
+        blocked_other = client.patch("/api/cart/items/D0010", headers=headers, json={"quantity": 2})
+        assert blocked_other.status_code == 422
+        assert blocked_other.json()["error"]["code"] == "ALLERGEN_VIOLATION"
+        assert client.delete("/api/cart/items/D0003", headers=headers).status_code == 200
         ok_patch = client.patch("/api/cart/items/D0010", headers=headers, json={"quantity": 2})
         assert ok_patch.status_code == 200
-        assert ok_patch.json()["version"] == version_before + 1
+        assert ok_patch.json()["version"] == version_before + 2
 
         # 6. Cross-user isolation unaffected
         assert client.get("/api/cart", headers=other_headers).json()["items"] == []

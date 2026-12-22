@@ -120,10 +120,15 @@ def test_cart_patch_rechecks_diet_after_profile_change_and_rolls_back(client: Te
     )
     assert override.status_code == 422
 
-    # 6. Compatible Jain-friendly dish D0005 CAN still be PATCHed
+    # 6. Under the Stage 8.6 full-cart invariant, PATCHing D0005 is blocked while
+    # incompatible D0001 remains in the cart. Removing D0001 allows PATCHing D0005.
+    blocked_other = client.patch("/api/cart/items/D0005", headers=headers, json={"quantity": 2})
+    assert blocked_other.status_code == 422
+    assert blocked_other.json()["error"]["code"] == "DIET_VIOLATION"
+    assert client.delete("/api/cart/items/D0001", headers=headers).status_code == 200
     ok_patch = client.patch("/api/cart/items/D0005", headers=headers, json={"quantity": 2})
     assert ok_patch.status_code == 200
-    assert ok_patch.json()["version"] == version_before + 1
+    assert ok_patch.json()["version"] == version_before + 2
 
     # 7. Cross-user isolation remains intact
     assert client.get("/api/cart", headers=other_headers).json()["items"] == []

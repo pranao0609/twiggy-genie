@@ -20,8 +20,12 @@ from app.db.models import (
     User,
     UserProfile,
 )
-from app.policy.allergen_policy import assert_allergen_compatibility
-from app.policy.dietary_policy import assert_dietary_compatibility
+from app.policy.engine import (
+    PolicyEvaluationResult,
+    assert_cart_policies,
+    assert_dish_policy,
+    evaluate_cart_policies,
+)
 from app.policy.safety import EMPTY_ALLERGEN_NOTE, evaluate_dish_safety
 from app.schemas.cart import (
     AddCartItemRequest,
@@ -138,25 +142,64 @@ def _enforce_restaurant_orderable_and_city(
 
 def _enforce_dish_safety(
     dish: Dish,
+    restaurant: Restaurant,
+    profile: UserProfile,
+    user: User,
+    *,
+    acknowledge_uncertain_allergen: bool,
+) -> None:
+    assert_dish_policy(
+        dish=dish,
+        restaurant=restaurant,
+        profile=profile,
+        current_user=user,
+        acknowledge_uncertain_allergen=acknowledge_uncertain_allergen,
+    )
+
+
+def _assert_resulting_cart_valid(
+    db: Session,
+    cart: Cart,
+    user: User,
     profile: UserProfile,
     *,
     acknowledge_uncertain_allergen: bool,
 ) -> None:
-    # Check allergens first to preserve canonical ALLERGEN_VIOLATION precedence over DIET_VIOLATION.
-    assert_allergen_compatibility(
-        dish_id=dish.id,
-        dish_name=dish.name,
-        dish_allergens=list(dish.allergens),
-        excluded_allergens=list(profile.allergens),
-        acknowledge_uncertain_allergen=acknowledge_uncertain_allergen,
+    """Validate the complete resulting cart via centralized policy engine before commit.
+
+    Rolls back the current transaction on any policy violation so failed mutations
+    never persist item changes, price snapshot updates, or version increments.
+    """
+    settings = get_settings()
+    db.flush()
+    rows = db.execute(
+        select(CartItem, Dish, Restaurant)
+        .join(Dish, Dish.id == CartItem.dish_id)
+        .join(Restaurant, Restaurant.id == Dish.restaurant_id)
+        .where(CartItem.cart_id == cart.id)
+        .order_by(Dish.id.asc())
+    ).all()
+    raw_items = [
+        (d.id, d.name, int(ci.unit_price_snapshot_inr), int(d.price_inr), int(ci.quantity))
+        for ci, d, _ in rows
+    ]
+    pricing = compute_cart_pricing(
+        raw_items,
+        delivery_fee_inr=settings.delivery_fee_inr,
+        tax_rate_bps=settings.tax_rate_bps,
     )
-    assert_dietary_compatibility(
-        veg_type=dish.veg_type,
-        jain_friendly=dish.jain_friendly,
-        profile_diet=profile.diet,
-        dish_id=dish.id,
-        dish_name=dish.name,
-    )
+    try:
+        assert_cart_policies(
+            cart=cart,
+            items_with_dishes=[(d, r) for _, d, r in rows],
+            profile=profile,
+            current_user=user,
+            pricing=pricing,
+            acknowledge_uncertain_allergen=acknowledge_uncertain_allergen,
+        )
+    except AppError:
+        db.rollback()
+        raise
 
 
 def _build_cart_snapshot(
@@ -302,7 +345,7 @@ def add_item_to_cart(
     _check_expected_version(cart, payload.expected_version)
 
     _enforce_restaurant_orderable_and_city(rest, profile)
-    _enforce_dish_safety(dish, profile, acknowledge_uncertain_allergen=ack)
+    _enforce_dish_safety(dish, rest, profile, user, acknowledge_uncertain_allergen=ack)
 
     if cart.restaurant_id is not None and cart.restaurant_id != rest.id:
         if not payload.replace_cart:
@@ -348,6 +391,7 @@ def add_item_to_cart(
             )
         )
 
+    _assert_resulting_cart_valid(db, cart, user, profile, acknowledge_uncertain_allergen=ack)
     cart.version += 1
     _invalidate_pending_confirmations(db, cart.id)
     db.commit()
@@ -384,31 +428,75 @@ def update_cart_item_quantity(
         if rest is None:
             raise AppError("RESTAURANT_NOT_FOUND", f"Restaurant {dish.restaurant_id!r} not found.", status_code=404)
         _enforce_restaurant_orderable_and_city(rest, profile)
-        # Re-evaluate dietary AND allergen compatibility against the user's current profile on PATCH.
+        # Re-evaluate dietary AND allergen compatibility through centralized policy engine on PATCH.
         # PATCH does not accept acknowledge_uncertain_allergen overrides.
-        assert_allergen_compatibility(
-            dish_id=dish.id,
-            dish_name=dish.name,
-            dish_allergens=list(dish.allergens),
-            excluded_allergens=list(profile.allergens),
-            acknowledge_uncertain_allergen=False,
-        )
-        assert_dietary_compatibility(
-            veg_type=dish.veg_type,
-            jain_friendly=dish.jain_friendly,
-            profile_diet=profile.diet,
-            dish_id=dish.id,
-            dish_name=dish.name,
-        )
+        _enforce_dish_safety(dish, rest, profile, user, acknowledge_uncertain_allergen=False)
         item.quantity = payload.quantity
         # Explicitly modified item refreshes its snapshot; untouched items keep original snapshots.
         item.unit_price_snapshot_inr = int(dish.price_inr)
+        # Validate the COMPLETE resulting cart before committing (PATCH never accepts uncertainty ack).
+        _assert_resulting_cart_valid(db, cart, user, profile, acknowledge_uncertain_allergen=False)
 
     cart.version += 1
     _invalidate_pending_confirmations(db, cart.id)
     db.commit()
     db.refresh(cart)
     return _build_cart_snapshot(db, cart, profile)
+
+
+def evaluate_cart_for_preview(
+    db: Session,
+    user: User,
+    *,
+    explicit_max_budget_inr: int | None = None,
+    acknowledge_uncertain_allergen: bool = False,
+) -> PolicyEvaluationResult:
+    """Read-only batch policy evaluation for cart preview readiness (Stage 8.6).
+
+    Never mutates cart items, price snapshots, cart version, or confirmation rows.
+    """
+    settings = get_settings()
+    profile = _get_profile(db, user)
+    cart = db.scalar(select(Cart).where(Cart.user_id == user.id))
+    if cart is None:
+        empty_pricing = compute_cart_pricing([], delivery_fee_inr=settings.delivery_fee_inr, tax_rate_bps=settings.tax_rate_bps)
+        placeholder = Cart(user_id=user.id, restaurant_id=None, version=1)
+        return evaluate_cart_policies(
+            cart=placeholder,
+            items_with_dishes=[],
+            profile=profile,
+            current_user=user,
+            pricing=empty_pricing,
+            explicit_max_budget_inr=explicit_max_budget_inr,
+            acknowledge_uncertain_allergen=acknowledge_uncertain_allergen,
+        )
+
+    rows = db.execute(
+        select(CartItem, Dish, Restaurant)
+        .join(Dish, Dish.id == CartItem.dish_id)
+        .join(Restaurant, Restaurant.id == Dish.restaurant_id)
+        .where(CartItem.cart_id == cart.id)
+        .order_by(Dish.id.asc())
+    ).all()
+    raw_items = [
+        (d.id, d.name, int(ci.unit_price_snapshot_inr), int(d.price_inr), int(ci.quantity))
+        for ci, d, _ in rows
+    ]
+    pricing = compute_cart_pricing(
+        raw_items,
+        delivery_fee_inr=settings.delivery_fee_inr,
+        tax_rate_bps=settings.tax_rate_bps,
+    )
+    items_with_dishes = [(d, r) for _, d, r in rows]
+    return evaluate_cart_policies(
+        cart=cart,
+        items_with_dishes=items_with_dishes,
+        profile=profile,
+        current_user=user,
+        pricing=pricing,
+        explicit_max_budget_inr=explicit_max_budget_inr,
+        acknowledge_uncertain_allergen=acknowledge_uncertain_allergen,
+    )
 
 
 def remove_cart_item(
