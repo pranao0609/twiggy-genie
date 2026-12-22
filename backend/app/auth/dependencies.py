@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 import jwt
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -61,3 +61,22 @@ def get_current_user(
 ) -> User:
     """Authenticate request and return only the User ORM instance."""
     return auth[0]
+
+
+def get_optional_auth(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> tuple[User, dict[str, Any]] | None:
+    """Optional Bearer auth for catalogue routes.
+
+    Returns None ONLY when no Authorization header is provided.
+    If ANY Authorization header IS present (including non-Bearer schemes),
+    invalid/expired/revoked tokens return 401.
+    """
+    auth_header = request.headers.get("Authorization")
+    if auth_header is None:
+        return None
+    parts = auth_header.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise AppError("UNAUTHORIZED", "Invalid Authorization Bearer token.", status_code=401)
+    return authenticate_bearer_token(parts[1].strip(), db)

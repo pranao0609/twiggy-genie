@@ -2,7 +2,7 @@
 
 MCP-native AI food-ordering assistant built for the **India AI Open Round 2 — AI Engineer (Build)** competition.
 
-> **Current Status:** Stages 0, 1, and 2 complete in a clean `frontend/` + `backend/` monorepo (dataset audit, system architecture, PostgreSQL 17 backend foundation, Alembic migrations through `0003_rate_limit_buckets`, dataset seeder, Argon2id auth, user profiles, `POST /api/eval/token`, Ruff lint setup, and Next.js frontend with live backend health check). Stage 3+ features (catalog search, carts, orders, `/mcp` tools, LangGraph agent) are not yet implemented.
+> **Current Status:** Stages 0–5 complete in a clean `frontend/` + `backend/` monorepo (dataset audit, system architecture, PostgreSQL 17 backend foundation, Alembic migrations through `0004_revoked_tokens`, dataset seeder, Argon2id auth, server-side logout, user profiles, `POST /api/eval/token`, Restaurant & Menu Catalogue API `M2`, Ruff lint setup, and Next.js frontend with live backend health check). Stage 6+ features (carts, orders, `/mcp` tools, LangGraph agent) are not yet implemented.
 
 ---
 
@@ -182,8 +182,18 @@ Supported profile `diet` values: `veg`, `jain`, `eggetarian`, `nonveg` (kept dis
 - Structured JSON logs redact `password`, `token`, `secret`, `authorization`, `api_key`, `confirmation_id`, and `Bearer ...` headers.
 - Restaurant `description` text contains 8 known prompt-injection payloads and must remain excluded from model-facing MCP outputs in Stage 4+.
 
+## Catalogue API Endpoints (Stage 5 — `M2`)
+
+All catalogue endpoints accept optional Bearer authentication (invalid, expired, revoked, or malformed non-Bearer `Authorization` headers return `401`).
+
+- `GET /api/restaurants` — search/filter/sort/paginate (`only_open=true` filters by `is_orderable`)
+- `GET /api/restaurants/{restaurant_id}` — single restaurant detail + availability + ETA
+- `GET /api/restaurants/{restaurant_id}/availability` — exact `Asia/Kolkata` availability status (`?at_time=...`)
+- `GET /api/restaurants/{restaurant_id}/menu` — restaurant menu with safety & allergen metadata statuses
+- `GET /api/restaurants/{restaurant_id}/dishes/{dish_id}` — single dish detail (cross-restaurant ID returns `404`)
+
 ## Known Limitations
 
-- Stage 3+ features (catalog search, carts, orders, `/mcp` Streamable HTTP tools, LangGraph agent) are not yet implemented.
+- Stage 6+ features (carts, orders, `/mcp` Streamable HTTP tools, LangGraph agent) are not yet implemented.
 - `X-Forwarded-For` first-hop IP extraction in rate limiting requires a trusted reverse proxy in production to overwrite spoofed client headers.
 - Automated TTL cleanup for expired `is_eval_user = true` accounts is not yet scheduled (bounded by `MAX_EVAL_USERS`).

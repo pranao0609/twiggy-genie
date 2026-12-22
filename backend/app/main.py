@@ -9,7 +9,7 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, eval_token, health, profile
+from app.api import auth, catalogue, eval_token, health, profile
 from app.core.config import get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
@@ -62,6 +62,7 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(eval_token.router)
     app.include_router(profile.router)
+    app.include_router(catalogue.router)
 
     return app
 

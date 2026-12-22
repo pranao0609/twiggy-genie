@@ -83,7 +83,7 @@ Creates a **fresh isolated user** (`is_eval_user = true`) with no street address
 ## 3. Restaurants, Search & Menus (`M2.1`–`M2.3`)
 
 ### 3.1 `GET /api/restaurants`
-- **Auth:** Optional Bearer (if present, defaults `city` and applies profile diet/allergen filters unless explicitly overridden by caller query params — **strict safety defaults ON for agent/MCP**).
+- **Auth:** Optional Bearer (if present, defaults `city` and applies profile diet/allergen filters. Explicit `?diet=...` override is permitted **for human REST catalogue browsing only**; `exclude_allergens` always **merges** with profile allergens. Future cart, order, and MCP operations MUST strictly enforce profile `diet` and `allergens` server-side with zero widening).
 - **Query Params:** `city`, `cuisine`, `query`, `max_price_inr`, `max_eta_minutes`, `min_rating`, `only_open` (`bool`, default `true`), `spice_max` (`0..5`), `diet`, `exclude_allergens` (comma-separated), `sort_by` (`relevance|eta|rating|price`), `page` (`1`), `page_size` (`20`, max `50`).
 - **Response (`200 OK`):**
   ```json
