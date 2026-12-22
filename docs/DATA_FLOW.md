@@ -1,0 +1,10 @@
+# Data Flow Summary — Twiggy Genie
+
+Cross-referenced from [docs/stage-1/SYSTEM_ARCHITECTURE.md](stage-1/SYSTEM_ARCHITECTURE.md), [docs/stage-1/ORDER_STATE_MACHINE.md](stage-1/ORDER_STATE_MACHINE.md), and [docs/stage-1/ETA_AND_SEARCH_DESIGN.md](stage-1/ETA_AND_SEARCH_DESIGN.md).
+
+1. **Client → Backend:** Next.js frontend and external harnesses call FastAPI over HTTPS (`REST /api/*` or `SSE`). Automated MCP clients and the LangGraph agent call `/mcp` (Streamable HTTP) with `Authorization: Bearer <jwt>`.
+2. **Authentication & Profile Boundary:** `get_current_user` derives `user_id` strictly from the verified JWT. `POST /api/eval/token` creates a fresh isolated user with no street address; ETA falls back deterministically to dataset-derived city centroids (`location_source: "city_centroid_fallback"`).
+3. **Dataset Ingestion (Offline/Release):** `scripts/seed_dataset.py` reads `data/extracted/twiggy_genie_v1/{restaurants,dishes}.json` read-only and performs idempotent PostgreSQL upserts preserving `R001`–`R120`, `D0001`–`D3000`, `spice_level: 0`, and repeated dish rows.
+4. **Search & Policy Pipeline (Stage 3+):** Parameterized SQL + deterministic Policy Engine filters by active city, `is_open`, cuisine, `ProfileDiet` ↔ `DishVegType`, declared allergens, fish-name regex block, explicit turn budget, spice (`0..5`), and ETA (`prep_minutes + travel_minutes`).
+5. **Transaction & Confirmation Flow (Stage 3+):** `preview_order` mints CSPRNG `confirmation_id` (SHA-256 stored, bound to `user_id`, `cart_id`, `cart_version`, live total, `10 min` TTL). Orders `> ₹2,000` additionally require a distinct single-use `high_value_approval_token` minted by non-MCP endpoint `POST /api/orders/high-value-approval`. `place_order` locks rows (`FOR UPDATE`), revalidates live prices & constraints, consumes tokens atomically, inserts order + timeline event, clears cart, and writes audit log.
+6. **Order Simulator Flow (Stage 3+):** Async DB-polled worker uses `FOR UPDATE SKIP LOCKED` on `orders.next_transition_at` and commits status updates + `order_status_events` (`UNIQUE (order_id, to_status)`) atomically.
