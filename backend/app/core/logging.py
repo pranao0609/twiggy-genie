@@ -39,7 +39,7 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": _BEARER_RE.sub(rf"\1{REDACTED}", record.getMessage()),
         }
-        for attr in ("trace_id", "user_id", "component", "action", "status_code", "latency_ms", "outcome"):
+        for attr in ("trace_id", "user_id", "component", "action", "status_code", "latency_ms", "outcome", "intent_source", "llm_provider", "llm_model"):
             if hasattr(record, attr):
                 val = getattr(record, attr)
                 payload[attr] = redact_value(attr, val)
