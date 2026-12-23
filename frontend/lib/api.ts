@@ -1,6 +1,7 @@
 import type {
   AddressResponse,
   AgentChatResponse,
+  AgentStreamEvent,
   AuthResponse,
   CartSnapshot,
   ConversationDetail,
@@ -262,6 +263,104 @@ export const agentApi = {
     message: string;
     high_value_approval_token?: string | null;
   }) => apiRequest<AgentChatResponse>("/api/agent/chat", { method: "POST", body: payload, auth: true }),
+  streamChat: async (
+    payload: {
+      thread_id?: string | null;
+      message: string;
+      high_value_approval_token?: string | null;
+    },
+    options: {
+      signal?: AbortSignal;
+      onEvent: (event: AgentStreamEvent) => void;
+    },
+  ): Promise<ApiResult<void> | ApiError> => {
+    const token = getStoredToken();
+    if (!token) {
+      return { ok: false, statusCode: 401, code: "UNAUTHORIZED", message: "Please log in to continue." };
+    }
+    const baseUrl = getApiBaseUrl();
+    const startedAt = performance.now();
+    try {
+      const response = await fetch(`${baseUrl}/api/agent/chat/stream`, {
+        method: "POST",
+        headers: {
+          Accept: "text/event-stream",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+        cache: "no-store",
+        signal: options.signal,
+      });
+
+      if (response.status === 401) {
+        setStoredToken(null);
+      }
+
+      if (!response.ok) {
+        const json = await response.json().catch(() => null);
+        const errObj = json?.error;
+        const msg =
+          (typeof errObj?.message === "string" && errObj.message) ||
+          (typeof json?.detail === "string" && json.detail) ||
+          `Stream failed (HTTP ${response.status}).`;
+        return {
+          ok: false,
+          statusCode: response.status,
+          code: typeof errObj?.code === "string" ? errObj.code : undefined,
+          message: msg,
+        };
+      }
+
+      if (!response.body) {
+        return { ok: false, message: "Streaming body is unavailable in this browser." };
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let sepIdx = buffer.indexOf("\n\n");
+        while (sepIdx !== -1) {
+          const frame = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          sepIdx = buffer.indexOf("\n\n");
+
+          const dataLines: string[] = [];
+          for (const rawLine of frame.split("\n")) {
+            const line = rawLine.replace(/\r$/, "");
+            if (!line || line.startsWith(":")) continue;
+            if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length === 0) continue;
+          const jsonText = dataLines.join("\n");
+          try {
+            const parsed = JSON.parse(jsonText) as AgentStreamEvent;
+            options.onEvent(parsed);
+          } catch {
+            // Skip malformed partial frame
+          }
+        }
+      }
+
+      return { ok: true, data: undefined, latencyMs: Math.round(performance.now() - startedAt) };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return { ok: false, code: "ABORTED", message: "Stream stopped." };
+      }
+      return {
+        ok: false,
+        message: err instanceof Error ? `Unable to reach backend stream: ${err.message}` : "Unable to reach backend stream.",
+      };
+    }
+  },
   listConversations: () =>
     apiRequest<ConversationSummary[]>("/api/agent/conversations", { auth: true }),
   getConversation: (threadId: string) =>

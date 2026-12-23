@@ -412,6 +412,45 @@ a {
   font-size: 0.82rem;
 }
 
+/* Live SSE execution timeline */
+.timeline-live {
+  background: #f8faf9;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.6rem 0.8rem;
+  max-width: 460px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.timeline-live-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+}
+
+.timeline-live-label {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.timeline-live-meta {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.timeline-live-summary {
+  font-size: 0.74rem;
+  color: var(--muted);
+  margin-left: 1.15rem;
+}
+
 @media (max-width: 640px) {
   .app-container {
     padding: 1rem 0.9rem 2rem;

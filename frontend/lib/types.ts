@@ -258,3 +258,37 @@ export interface ConversationMessageItem {
 export interface ConversationDetail extends ConversationSummary {
   messages: ConversationMessageItem[];
 }
+
+export type StreamEventType =
+  | "stream.started"
+  | "agent.status"
+  | "tool.started"
+  | "tool.completed"
+  | "tool.failed"
+  | "tool.retry"
+  | "response.delta"
+  | "cart.updated"
+  | "approval.required"
+  | "stream.completed"
+  | "stream.error";
+
+export interface AgentStreamEvent {
+  event_id: string;
+  stream_id: string;
+  conversation_id: string | null;
+  sequence: number;
+  timestamp: string;
+  schema_version: "1.0";
+  type: StreamEventType;
+  data: Record<string, unknown>;
+}
+
+export interface LiveTimelineEntry {
+  id: string;
+  kind: "status" | "tool" | "approval";
+  label: string;
+  status: "running" | "completed" | "failed" | "retrying";
+  latencyMs?: number;
+  summary?: string;
+  errorCode?: string;
+}

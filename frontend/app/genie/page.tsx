@@ -6,20 +6,23 @@ import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "re
 import { agentApi, cartApi, getStoredToken, ordersApi } from "@/lib/api";
 import { formatInr } from "@/lib/formatters";
 import type {
+  AgentStreamEvent,
   CartSnapshot,
   ConversationSummary,
+  LiveTimelineEntry,
   OrderDetail,
   OrderPreviewResponse,
-  ToolTraceEntry,
 } from "@/lib/types";
 
 interface ChatMsg {
+  id: string;
   role: "user" | "assistant";
   content: string;
-  toolTrace?: ToolTraceEntry[];
+  timeline?: LiveTimelineEntry[];
   preview?: OrderPreviewResponse | null;
   requiresHv?: boolean;
   placedOrder?: OrderDetail | null;
+  streaming?: boolean;
   timestamp: string;
 }
 
@@ -41,13 +44,142 @@ function parseNumberedOptions(content: string): Array<{ index: number; label: st
   return results;
 }
 
+function nowClock(): string {
+  return new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+}
+
 function makeWelcomeMessage(): ChatMsg {
   return {
+    id: "welcome",
     role: "assistant",
     content:
       "Hello! What would you like to eat today?\n\nI can help you discover restaurants, compare dishes, manage your cart, and place your order safely.",
-    timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+    timestamp: nowClock(),
   };
+}
+
+function statusGlyph(status: LiveTimelineEntry["status"]): string {
+  if (status === "completed") return "✓";
+  if (status === "failed") return "✕";
+  if (status === "retrying") return "↻";
+  return "…";
+}
+
+function applyStreamEventToTimeline(
+  prev: LiveTimelineEntry[],
+  evt: AgentStreamEvent,
+): LiveTimelineEntry[] {
+  const d = evt.data;
+  if (evt.type === "agent.status") {
+    const stage = String(d.stage || "status");
+    const label = String(d.label || stage);
+    const status = d.status === "completed" ? "completed" : "running";
+    const existingIdx = prev.findIndex((x) => x.kind === "status" && x.id === `status:${stage}`);
+    if (existingIdx >= 0) {
+      const next = [...prev];
+      next[existingIdx] = { ...next[existingIdx], label, status };
+      return next;
+    }
+    return [...prev, { id: `status:${stage}`, kind: "status", label, status }];
+  }
+  if (evt.type === "tool.started") {
+    const tool = String(d.tool || "tool");
+    const inputSummary = typeof d.input_summary === "string" ? d.input_summary : undefined;
+    return [
+      ...prev,
+      {
+        id: `tool:${tool}:${evt.sequence}`,
+        kind: "tool",
+        label: tool,
+        status: "running",
+        summary: inputSummary,
+      },
+    ];
+  }
+  if (evt.type === "tool.retry") {
+    const tool = String(d.tool || "tool");
+    const reason = typeof d.reason === "string" ? d.reason : "Retrying";
+    const attempt = d.attempt ? `attempt ${String(d.attempt)}` : "retrying";
+    const next = [...prev];
+    for (let i = next.length - 1; i >= 0; i -= 1) {
+      if (next[i].kind === "tool" && next[i].label === tool && next[i].status === "running") {
+        next[i] = { ...next[i], status: "retrying", summary: `${attempt}: ${reason}` };
+        return next;
+      }
+    }
+    return [...next, { id: `retry:${tool}:${evt.sequence}`, kind: "tool", label: tool, status: "retrying", summary: reason }];
+  }
+  if (evt.type === "tool.completed") {
+    const tool = String(d.tool || "tool");
+    const latencyMs = typeof d.latency_ms === "number" ? d.latency_ms : undefined;
+    const summary = typeof d.summary === "string" ? d.summary : undefined;
+    const next = [...prev];
+    for (let i = next.length - 1; i >= 0; i -= 1) {
+      if (next[i].kind === "tool" && next[i].label === tool && (next[i].status === "running" || next[i].status === "retrying")) {
+        next[i] = { ...next[i], status: "completed", latencyMs, summary };
+        return next;
+      }
+    }
+    return [...next, { id: `tool:${tool}:${evt.sequence}`, kind: "tool", label: tool, status: "completed", latencyMs, summary }];
+  }
+  if (evt.type === "tool.failed") {
+    const tool = String(d.tool || "tool");
+    const latencyMs = typeof d.latency_ms === "number" ? d.latency_ms : undefined;
+    const summary = typeof d.summary === "string" ? d.summary : undefined;
+    const errorCode = typeof d.error_code === "string" ? d.error_code : undefined;
+    const next = [...prev];
+    for (let i = next.length - 1; i >= 0; i -= 1) {
+      if (next[i].kind === "tool" && next[i].label === tool && (next[i].status === "running" || next[i].status === "retrying")) {
+        next[i] = { ...next[i], status: "failed", latencyMs, summary, errorCode };
+        return next;
+      }
+    }
+    return [...next, { id: `tool:${tool}:${evt.sequence}`, kind: "tool", label: tool, status: "failed", latencyMs, summary, errorCode }];
+  }
+  if (evt.type === "approval.required") {
+    const summary = typeof d.summary === "string" ? d.summary : "Waiting for your approval";
+    return [
+      ...prev,
+      {
+        id: `approval:${evt.sequence}`,
+        kind: "approval",
+        label: d.requires_high_value_approval ? "High-value approval required" : "Waiting for your confirmation",
+        status: "running",
+        summary,
+      },
+    ];
+  }
+  return prev;
+}
+
+function TimelinePanel({ entries, live }: { entries: LiveTimelineEntry[]; live?: boolean }) {
+  if (!entries.length) return null;
+  const content = (
+    <div className="timeline-live" aria-label="Agent execution timeline">
+      {entries.map((entry, idx) => (
+        <div key={entry.id}>
+          <div className="timeline-live-row">
+            <span className="timeline-live-label">
+              <span aria-hidden="true">[{idx + 1}]</span>
+              <span>{entry.label}</span>
+            </span>
+            <span className="timeline-live-meta">
+              {statusGlyph(entry.status)}
+              {entry.latencyMs !== undefined ? ` ${entry.latencyMs} ms` : ""}
+            </span>
+          </div>
+          {entry.summary && <div className="timeline-live-summary">{entry.summary}</div>}
+        </div>
+      ))}
+    </div>
+  );
+  if (live) return content;
+  return (
+    <details className="text-xs muted" style={{ maxWidth: 460 }}>
+      <summary style={{ cursor: "pointer" }}>Execution trace ({entries.length} steps)</summary>
+      <div className="mt-1">{content}</div>
+    </details>
+  );
 }
 
 export default function GenieChatPage() {
@@ -55,6 +187,7 @@ export default function GenieChatPage() {
   const [threadId, setThreadId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [cart, setCart] = useState<CartSnapshot | null>(null);
+  const [liveCartBadge, setLiveCartBadge] = useState<{ itemCount: number; totalInr: number } | null>(null);
   const [messages, setMessages] = useState<ChatMsg[]>([makeWelcomeMessage()]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -63,11 +196,14 @@ export default function GenieChatPage() {
   // High-value approval token kept strictly in React memory (NEVER localStorage/sessionStorage).
   const [hvToken, setHvToken] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const syncCartAndHistory = useCallback(async () => {
     const [cartRes, convRes] = await Promise.all([cartApi.get(), agentApi.listConversations()]);
     if (cartRes.ok) {
       setCart(cartRes.data);
+      const itemCount = cartRes.data.items.reduce((sum, it) => sum + it.quantity, 0);
+      setLiveCartBadge({ itemCount, totalInr: cartRes.data.grand_total_inr });
     }
     if (convRes.ok) {
       setConversations(convRes.data);
@@ -80,6 +216,9 @@ export default function GenieChatPage() {
       return;
     }
     void syncCartAndHistory();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [router, syncCartAndHistory]);
 
   useEffect(() => {
@@ -87,6 +226,7 @@ export default function GenieChatPage() {
   }, [messages, sending]);
 
   async function restoreConversation(targetThreadId: string) {
+    abortRef.current?.abort();
     if (!targetThreadId) {
       setThreadId(null);
       setHvToken(null);
@@ -107,6 +247,7 @@ export default function GenieChatPage() {
     setHvToken(null);
     setMessages(
       res.data.messages.map((m) => ({
+        id: m.id,
         role: m.role === "user" ? "user" : "assistant",
         content: m.content,
         timestamp: new Date(m.created_at).toLocaleTimeString("en-IN", {
@@ -117,51 +258,146 @@ export default function GenieChatPage() {
     );
   }
 
+  function handleStopStream() {
+    abortRef.current?.abort();
+  }
+
   async function sendMessage(text: string, approvalTokenOverride?: string | null) {
     const trimmed = text.trim();
     if (!trimmed || sending) return;
     setError(null);
     setInput("");
+
+    const userMsgId = `u_${Date.now()}`;
+    const assistantMsgId = `a_${Date.now()}`;
     setMessages((prev) => [
       ...prev,
+      { id: userMsgId, role: "user", content: trimmed, timestamp: nowClock() },
       {
-        role: "user",
-        content: trimmed,
-        timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+        id: assistantMsgId,
+        role: "assistant",
+        content: "",
+        timeline: [],
+        streaming: true,
+        timestamp: nowClock(),
       },
     ]);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
     setSending(true);
-    const res = await agentApi.chat({
-      thread_id: threadId,
-      message: trimmed,
-      high_value_approval_token: approvalTokenOverride ?? hvToken,
-    });
+
+    const res = await agentApi.streamChat(
+      {
+        thread_id: threadId,
+        message: trimmed,
+        high_value_approval_token: approvalTokenOverride ?? hvToken,
+      },
+      {
+        signal: controller.signal,
+        onEvent: (evt) => {
+          if (evt.conversation_id) {
+            setThreadId((curr) => curr || evt.conversation_id);
+          }
+
+          if (evt.type === "cart.updated") {
+            const count = Number(evt.data.item_count || 0);
+            const total = Number(evt.data.grand_total_inr || 0);
+            setLiveCartBadge({ itemCount: count, totalInr: total });
+          }
+
+          if (evt.type === "response.delta") {
+            const delta = typeof evt.data.delta === "string" ? evt.data.delta : "";
+            if (!delta) return;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId ? { ...m, content: `${m.content}${delta}` } : m,
+              ),
+            );
+            return;
+          }
+
+          if (evt.type === "stream.completed") {
+            const wfStatus = String(evt.data.workflow_status || "idle");
+            const reply = typeof evt.data.assistant_reply === "string" ? evt.data.assistant_reply : "";
+            const preview = (evt.data.pending_preview as OrderPreviewResponse | null) || null;
+            const requiresHv = Boolean(evt.data.requires_high_value_approval);
+            const placedOrder =
+              wfStatus === "order_placed" ? ((evt.data.current_order as OrderDetail | null) || null) : null;
+            if (typeof evt.data.thread_id === "string") {
+              setThreadId(evt.data.thread_id);
+            }
+            if (wfStatus === "order_placed" || wfStatus === "idle") {
+              setHvToken(null);
+            }
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      content: reply || m.content,
+                      preview,
+                      requiresHv,
+                      placedOrder,
+                      streaming: false,
+                    }
+                  : m,
+              ),
+            );
+            return;
+          }
+
+          if (evt.type === "stream.error") {
+            const errMsg =
+              typeof evt.data.message === "string"
+                ? evt.data.message
+                : "Unable to complete Genie request.";
+            setError(errMsg);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? { ...m, content: m.content || errMsg, streaming: false }
+                  : m,
+              ),
+            );
+            return;
+          }
+
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantMsgId
+                ? { ...m, timeline: applyStreamEventToTimeline(m.timeline || [], evt) }
+                : m,
+            ),
+          );
+        },
+      },
+    );
+
+    abortRef.current = null;
     setSending(false);
+
     if (!res.ok) {
       if (res.statusCode === 401) {
         router.replace("/login");
         return;
       }
-      setError(res.message);
-      return;
+      if (res.code !== "ABORTED") {
+        setError(res.message);
+      }
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantMsgId
+            ? {
+                ...m,
+                content: m.content || (res.code === "ABORTED" ? "Streaming stopped." : res.message),
+                streaming: false,
+              }
+            : m,
+        ),
+      );
     }
-    setThreadId(res.data.thread_id);
-    if (res.data.workflow_status === "order_placed" || res.data.workflow_status === "idle") {
-      setHvToken(null);
-    }
-    setMessages((prev) => [
-      ...prev,
-      {
-        role: "assistant",
-        content: res.data.assistant_reply,
-        toolTrace: res.data.tool_trace,
-        preview: res.data.pending_preview,
-        requiresHv: res.data.requires_high_value_approval,
-        placedOrder:
-          res.data.workflow_status === "order_placed" ? res.data.current_order : null,
-        timestamp: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
-      },
-    ]);
+
     void syncCartAndHistory();
   }
 
@@ -186,14 +422,20 @@ export default function GenieChatPage() {
     }
   }
 
-  const cartItemCount = cart ? cart.items.reduce((sum, it) => sum + it.quantity, 0) : 0;
+  const cartItemCount =
+    liveCartBadge !== null
+      ? liveCartBadge.itemCount
+      : cart
+        ? cart.items.reduce((sum, it) => sum + it.quantity, 0)
+        : 0;
+  const cartTotalInr = liveCartBadge !== null ? liveCartBadge.totalInr : (cart?.grand_total_inr ?? 0);
 
   return (
     <div className="form-stack">
       <div className="row-between">
         <div>
           <h1>Genie Assistant</h1>
-          <p className="muted text-sm">Connected to your LangGraph agent and 8-tool MCP server.</p>
+          <p className="muted text-sm">Real-time streaming connected to LangGraph and the 8-tool MCP server.</p>
         </div>
         <div className="row">
           {conversations.length > 0 && (
@@ -215,12 +457,13 @@ export default function GenieChatPage() {
             </select>
           )}
           <Link href="/cart" className="btn btn-secondary btn-sm">
-            Cart{cartItemCount > 0 && cart ? ` (${cartItemCount} · ${formatInr(cart.grand_total_inr)})` : ""}
+            Cart{cartItemCount > 0 ? ` (${cartItemCount} · ${formatInr(cartTotalInr)})` : ""}
           </Link>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => {
+              abortRef.current?.abort();
               setThreadId(null);
               setHvToken(null);
               setError(null);
@@ -239,12 +482,12 @@ export default function GenieChatPage() {
           {messages.map((m, idx) => {
             const isLatest = idx === messages.length - 1;
             const options =
-              m.role === "assistant" && isLatest && !m.preview && !m.placedOrder
+              m.role === "assistant" && isLatest && !m.streaming && !m.preview && !m.placedOrder
                 ? parseNumberedOptions(m.content)
                 : [];
             return (
               <div
-                key={idx}
+                key={m.id}
                 style={{
                   display: "flex",
                   flexDirection: "column",
@@ -252,9 +495,15 @@ export default function GenieChatPage() {
                   gap: "0.35rem",
                 }}
               >
-                <div className={`bubble ${m.role === "user" ? "bubble-user" : "bubble-assistant"}`}>
-                  {m.content}
-                </div>
+                {m.role === "assistant" && m.timeline && m.timeline.length > 0 && (
+                  <TimelinePanel entries={m.timeline} live={Boolean(m.streaming)} />
+                )}
+
+                {(m.content || m.streaming) && (
+                  <div className={`bubble ${m.role === "user" ? "bubble-user" : "bubble-assistant"}`}>
+                    {m.content || (m.streaming ? "Working on your request..." : "")}
+                  </div>
+                )}
 
                 {options.length > 0 && (
                   <div className="form-stack" style={{ maxWidth: 460, gap: "0.35rem" }}>
@@ -331,26 +580,10 @@ export default function GenieChatPage() {
                   </div>
                 )}
 
-                {m.toolTrace && m.toolTrace.length > 0 && (
-                  <details className="text-xs muted" style={{ maxWidth: 420 }}>
-                    <summary style={{ cursor: "pointer" }}>Activity ({m.toolTrace.length} steps)</summary>
-                    <ul style={{ marginLeft: "1rem", marginTop: "0.25rem" }}>
-                      {m.toolTrace.map((t, i) => (
-                        <li key={i}>
-                          {t.node}
-                          {t.tool_name ? ` → ${t.tool_name}` : ""} ({t.outcome}
-                          {t.latency_ms ? `, ${t.latency_ms}ms` : ""})
-                        </li>
-                      ))}
-                    </ul>
-                  </details>
-                )}
-
                 <span className="text-xs muted">{m.timestamp}</span>
               </div>
             );
           })}
-          {sending && <div className="bubble bubble-assistant muted">Genie is thinking...</div>}
           <div ref={endRef} />
         </div>
 
@@ -374,14 +607,20 @@ export default function GenieChatPage() {
             onKeyDown={handleKeyDown}
             placeholder="Ask Genie for dishes, cart, or orders..."
           />
-          <button
-            type="button"
-            disabled={sending || !input.trim()}
-            onClick={() => void sendMessage(input)}
-            className="btn btn-primary"
-          >
-            Send
-          </button>
+          {sending ? (
+            <button type="button" onClick={handleStopStream} className="btn btn-danger">
+              Stop
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!input.trim()}
+              onClick={() => void sendMessage(input)}
+              className="btn btn-primary"
+            >
+              Send
+            </button>
+          )}
         </div>
       </div>
     </div>

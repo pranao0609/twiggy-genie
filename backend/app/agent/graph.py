@@ -20,6 +20,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from sqlalchemy.orm import Session
 
+from app.agent.events import EventEmitter
 from app.agent.intents import extract_intent_with_provider
 from app.agent.mcp_adapter import GenieMcpAdapter, McpToolCallError
 from app.agent.state import GenieState
@@ -291,6 +292,7 @@ class AgentRuntimeContext:
     db: Session
     mcp: GenieMcpAdapter
     high_value_approval_token: str | None = None
+    event_emitter: EventEmitter | None = None
 
 
 _runtime_ctx_var: ContextVar[AgentRuntimeContext | None] = ContextVar("twiggy_agent_runtime", default=None)
@@ -301,6 +303,17 @@ def _get_runtime() -> AgentRuntimeContext:
     if ctx is None:
         raise RuntimeError("Agent runtime context is not initialized.")
     return ctx
+
+
+def _emit_event(event_type: str, data: dict[str, Any]) -> None:
+    ctx = _runtime_ctx_var.get()
+    emitter = ctx.event_emitter if ctx is not None else None
+    if emitter is not None and not emitter.is_cancelled:
+        emitter.emit(event_type, data)  # type: ignore[arg-type]
+
+
+def _emit_status(stage: str, label: str, status: Literal["running", "completed"] = "running") -> None:
+    _emit_event("agent.status", {"stage": stage, "label": label, "status": status})
 
 
 def _record_trace(
@@ -332,6 +345,38 @@ def _safe_mcp_call(state: GenieState, node: str, tool_name: str, args: dict[str,
     try:
         data, latency = rt.mcp.call_tool(tool_name, args)
         trace = _record_trace(state, node=node, tool_name=tool_name, latency_ms=latency, outcome="ok")
+        if tool_name in ("add_to_cart", "view_cart") and isinstance(data, dict):
+            items = data.get("items") or []
+            qty = sum(int(i.get("quantity") or 0) for i in items)
+            total = int(data.get("grand_total_inr") or 0)
+            version = int(data.get("version") or 1)
+            _emit_event(
+                "cart.updated",
+                {
+                    "item_count": qty,
+                    "grand_total_inr": total,
+                    "version": max(1, version),
+                    "summary": f"{qty} item{'s' if qty != 1 else ''} · Rs. {total}" if qty else "Cart is empty",
+                },
+            )
+        if tool_name == "preview_order" and isinstance(data, dict):
+            needs_hv = bool(data.get("requires_high_value_approval"))
+            total = int(data.get("grand_total_inr") or 0)
+            version = int(data.get("cart_version") or 1)
+            _emit_event(
+                "approval.required",
+                {
+                    "kind": "high_value_approval" if needs_hv else "order_confirmation",
+                    "requires_high_value_approval": needs_hv,
+                    "grand_total_inr": total,
+                    "cart_version": max(1, version),
+                    "summary": (
+                        f"Approval required for order of Rs. {total}"
+                        if needs_hv
+                        else f"Waiting for your confirmation (Rs. {total})"
+                    ),
+                },
+            )
         return data, trace, None
     except McpToolCallError as exc:
         trace = _record_trace(state, node=node, tool_name=tool_name, outcome="error", error_code=exc.error_code)
@@ -339,9 +384,11 @@ def _safe_mcp_call(state: GenieState, node: str, tool_name: str, args: dict[str,
 
 
 def node_load_profile(state: GenieState) -> dict[str, Any]:
+    _emit_status("load_profile", "Checking profile and preferences")
     rt = _get_runtime()
     prof = get_user_profile(rt.db, rt.user)
     trace = _record_trace(state, node="load_profile", outcome="ok")
+    _emit_status("load_profile", "Profile and preferences loaded", status="completed")
     return {
         "user_id": str(rt.user.id),
         "dietary_preferences": prof.diet.value,
@@ -353,6 +400,7 @@ def node_load_profile(state: GenieState) -> dict[str, Any]:
 
 
 def node_extract_intent(state: GenieState) -> dict[str, Any]:
+    _emit_status("extract_intent", "Understanding your request")
     settings = get_settings()
     has_pending = bool(state.get("pending_confirmation_id"))
     extracted, source = extract_intent_with_provider(
@@ -415,6 +463,7 @@ def _route_after_intent(state: GenieState) -> str:
 
 
 def node_clarify(state: GenieState) -> dict[str, Any]:
+    _emit_status("clarify", "Preparing a clarifying question", status="completed")
     q = "What cuisine, dish, or dietary style are you in the mood for?"
     return {
         "workflow_status": "clarifying",
@@ -440,6 +489,7 @@ def node_unsupported_remove(state: GenieState) -> dict[str, Any]:
 
 
 def node_discover_restaurants(state: GenieState) -> dict[str, Any]:
+    _emit_status("discover_restaurants", "Finding restaurants")
     entities = state.get("entities") or {}
     args: dict[str, Any] = {"only_open": True, "page_size": 5}
     if entities.get("city"):
@@ -474,6 +524,7 @@ def node_discover_restaurants(state: GenieState) -> dict[str, Any]:
 
 
 def node_select_menu(state: GenieState) -> dict[str, Any]:
+    _emit_status("select_menu", "Checking menu and safety policies")
     entities = state.get("entities") or {}
     dish_query = (entities.get("dish_query") or "").strip() or None
     rest_query = (entities.get("restaurant_query") or "").strip() or None
@@ -732,6 +783,7 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
 
 
 def node_modify_cart(state: GenieState) -> dict[str, Any]:
+    _emit_status("modify_cart", "Updating cart")
     entities = state.get("entities") or {}
     rel_ref = entities.get("relative_reference") or ""
     delta_or_target = int(entities.get("quantity") or 0)
@@ -794,6 +846,7 @@ def node_modify_cart(state: GenieState) -> dict[str, Any]:
 
 
 def node_alternatives(state: GenieState) -> dict[str, Any]:
+    _emit_status("alternatives", "Checking safer or lower-priced alternatives")
     entities = state.get("entities") or {}
     cart_data, trace, err = _safe_mcp_call(state, "alternatives", "view_cart", {})
     if err:
@@ -838,6 +891,7 @@ def node_alternatives(state: GenieState) -> dict[str, Any]:
 
 
 def node_view_cart(state: GenieState) -> dict[str, Any]:
+    _emit_status("view_cart", "Reading your cart")
     data, trace, err = _safe_mcp_call(state, "view_cart", "view_cart", {})
     if err:
         return {"workflow_status": "error", "error": err, "assistant_reply": err["message"], "tool_trace": trace}
@@ -857,6 +911,7 @@ def node_view_cart(state: GenieState) -> dict[str, Any]:
 
 
 def node_preview_order(state: GenieState) -> dict[str, Any]:
+    _emit_status("preview_order", "Calculating order preview")
     entities = state.get("entities") or {}
     args: dict[str, Any] = {}
     if entities.get("max_price_inr"):
@@ -955,6 +1010,7 @@ def node_handle_confirmation(state: GenieState) -> dict[str, Any]:
 
 
 def node_place_order(state: GenieState) -> dict[str, Any]:
+    _emit_status("place_order", "Verifying confirmation and placing order")
     # Independent final authorization gate: LLM intent alone can NEVER place an order.
     if classify_confirmation_message(state.get("user_message")) != "confirm":
         return {
@@ -1005,6 +1061,7 @@ def node_place_order(state: GenieState) -> dict[str, Any]:
 
 
 def node_track_order(state: GenieState) -> dict[str, Any]:
+    _emit_status("track_order", "Tracking order")
     entities = state.get("entities") or {}
     oid = entities.get("order_id") or (state.get("current_order") or {}).get("order_id")
     if not oid:
@@ -1027,6 +1084,7 @@ def node_track_order(state: GenieState) -> dict[str, Any]:
 
 
 def node_cancel_order(state: GenieState) -> dict[str, Any]:
+    _emit_status("cancel_order", "Cancelling order")
     entities = state.get("entities") or {}
     oid = entities.get("order_id") or (state.get("current_order") or {}).get("order_id")
     if not oid:
@@ -1121,6 +1179,7 @@ def run_genie_turn(
     resume: bool = False,
     prior_state: dict[str, Any] | None = None,
     high_value_approval_token: str | None = None,
+    event_emitter: EventEmitter | None = None,
 ) -> dict[str, Any]:
     """Execute one authenticated turn on the LangGraph Genie Agent."""
     rt = AgentRuntimeContext(
@@ -1128,6 +1187,7 @@ def run_genie_turn(
         db=db,
         mcp=mcp,
         high_value_approval_token=high_value_approval_token,
+        event_emitter=event_emitter,
     )
     token = _runtime_ctx_var.set(rt)
     config = {"configurable": {"thread_id": thread_id}}

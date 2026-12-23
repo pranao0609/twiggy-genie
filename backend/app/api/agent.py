@@ -15,15 +15,19 @@ Security:
 from __future__ import annotations
 
 import hashlib
+import queue
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.memory import MemorySaver
 from sqlalchemy import select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.agent.events import EventEmitter, chunk_reply_text, format_sse, format_sse_comment
 from app.agent.graph import build_genie_graph, run_genie_turn
 from app.agent.mcp_adapter import GenieMcpAdapter
 from app.auth.dependencies import get_current_auth
@@ -202,6 +206,204 @@ def post_agent_chat(
         current_order=state.get("current_order"),
         tool_trace=list(state.get("tool_trace") or []),
         error=state.get("error"),
+    )
+
+
+@router.post("/chat/stream")
+def post_agent_chat_stream(
+    payload: AgentChatRequest,
+    request: Request,
+    auth: tuple[User, dict] = Depends(get_current_auth),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Authenticated SSE streaming endpoint sharing the exact same LangGraph + MCP execution path."""
+    user, _ = auth
+    raw_token = _extract_raw_bearer(request)
+    settings = get_settings()
+
+    # Validate ownership or create conversation BEFORE starting the SSE stream
+    if payload.thread_id is not None:
+        conv = db.scalar(
+            select(Conversation).where(Conversation.id == payload.thread_id, Conversation.user_id == user.id)
+        )
+        if conv is None:
+            raise AppError("CONVERSATION_NOT_FOUND", "Conversation not found.", status_code=404)
+    else:
+        conv = Conversation(
+            user_id=user.id,
+            title=payload.message[:80],
+        )
+        db.add(conv)
+        db.commit()
+        db.refresh(conv)
+
+    conv_id = conv.id
+    user_id = user.id
+    bind = db.get_bind()
+    asgi_app = request.app
+    emitter = EventEmitter(conversation_id=str(conv_id), max_buffer=256)
+
+    def _worker() -> None:
+        session_factory = sessionmaker(bind=bind, expire_on_commit=False)
+        try:
+            with session_factory() as wdb:
+                worker_user = wdb.get(User, user_id)
+                if worker_user is None:
+                    emitter.emit(
+                        "stream.error",
+                        {
+                            "error_code": "UNAUTHORIZED",
+                            "message": "Authenticated user not found.",
+                            "retryable": False,
+                        },
+                    )
+                    return
+
+                with _conversation_turn_lock(wdb, conv_id):
+                    prior_state = _load_latest_state(wdb, conv_id)
+                    wdb.add(
+                        Message(
+                            conversation_id=conv_id,
+                            role=MessageRole.USER,
+                            content=payload.message,
+                        )
+                    )
+                    wdb.commit()
+
+                    config = {"configurable": {"thread_id": str(conv_id)}}
+                    snapshot = _graph.get_state(config)
+                    has_interrupt = bool(getattr(snapshot, "next", ()))
+
+                    mcp = GenieMcpAdapter(
+                        bearer_token=raw_token,
+                        endpoint_url=settings.mcp_endpoint_url,
+                        asgi_app=asgi_app,
+                        timeout_seconds=settings.mcp_request_timeout_seconds,
+                        max_retries=1,
+                        event_callback=lambda etype, edata: emitter.emit(etype, edata),  # type: ignore[arg-type]
+                    )
+
+                    outcome = run_genie_turn(
+                        graph=_graph,
+                        thread_id=str(conv_id),
+                        user=worker_user,
+                        db=wdb,
+                        mcp=mcp,
+                        message=payload.message,
+                        resume=has_interrupt,
+                        prior_state=prior_state,
+                        high_value_approval_token=payload.high_value_approval_token,
+                        event_emitter=emitter,
+                    )
+                    state = outcome["state"]
+                    safe_meta = _sanitize_state_for_persistence(state)
+
+                    wdb.add(
+                        Message(
+                            conversation_id=conv_id,
+                            role=MessageRole.ASSISTANT,
+                            content=outcome["assistant_reply"],
+                            tool_calls_json=safe_meta,
+                        )
+                    )
+                    conv_row = wdb.get(Conversation, conv_id)
+                    if conv_row is not None:
+                        conv_row.updated_at = datetime.now(UTC)
+                    wdb.commit()
+
+                if not emitter.is_cancelled:
+                    emitter.emit(
+                        "agent.status",
+                        {"stage": "prepare_response", "label": "Preparing your response", "status": "completed"},
+                    )
+                    for chunk in chunk_reply_text(outcome["assistant_reply"]):
+                        if emitter.is_cancelled:
+                            break
+                        emitter.emit(
+                            "response.delta",
+                            {"delta": chunk, "delivery_mode": "chunked_reply"},
+                        )
+
+                    pending_preview = state.get("pending_preview")
+                    needs_hv = bool(pending_preview and pending_preview.get("requires_high_value_approval"))
+                    emitter.emit(
+                        "stream.completed",
+                        {
+                            "thread_id": str(conv_id),
+                            "assistant_reply": outcome["assistant_reply"],
+                            "workflow_status": state.get("workflow_status") or "idle",
+                            "interrupted": bool(outcome["interrupted"]),
+                            "pending_preview": pending_preview,
+                            "requires_high_value_approval": needs_hv,
+                            "current_order": state.get("current_order"),
+                            "error": state.get("error"),
+                        },
+                    )
+        except AppError as exc:
+            emitter.emit(
+                "stream.error",
+                {
+                    "error_code": exc.code,
+                    "message": exc.message[:200],
+                    "retryable": False,
+                },
+            )
+        except Exception:
+            # Never leak raw exception messages or stack traces over SSE
+            emitter.emit(
+                "stream.error",
+                {
+                    "error_code": "INTERNAL_ERROR",
+                    "message": "Unable to complete Genie request. Please try again.",
+                    "retryable": True,
+                },
+            )
+        finally:
+            emitter.close()
+
+    async def _event_generator():
+        started = emitter.build_event(
+            "stream.started",
+            {"status": "started", "message": "Connected to Genie stream"},
+        )
+        yield format_sse(started)
+
+        worker = threading.Thread(target=_worker, name=f"genie-sse-{conv_id.hex[:8]}", daemon=True)
+        worker.start()
+
+        import asyncio
+
+        idle_ticks = 0
+        try:
+            while True:
+                if await request.is_disconnected():
+                    emitter.cancel()
+                    break
+                try:
+                    evt = await asyncio.to_thread(emitter.get, 0.25)
+                except queue.Empty:
+                    idle_ticks += 1
+                    if idle_ticks >= 40:  # ~10s keepalive heartbeat
+                        idle_ticks = 0
+                        yield format_sse_comment("keepalive")
+                    continue
+                idle_ticks = 0
+                if evt is None:
+                    break
+                yield format_sse(evt)
+                if evt.type in ("stream.completed", "stream.error"):
+                    break
+        finally:
+            emitter.cancel()
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
