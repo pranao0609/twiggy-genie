@@ -174,10 +174,36 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
         entities.spice_max = 1
 
     # Explicit confirmation / rejection when a preview is pending
+    # Keep aligned with graph.classify_confirmation_message() (exact-phrase only, never substring).
     if has_pending_confirmation:
-        if re.fullmatch(r"\s*(yes|yep|yeah|confirm|place it|yes,?\s*place it|go ahead|proceed)\s*[.!]*\s*", low):
+        norm_confirm = re.sub(r"\s+", " ", low).rstrip(".!")
+        if norm_confirm in {
+            "yes",
+            "yes, place it",
+            "yes place it",
+            "confirm",
+            "confirm order",
+            "go ahead",
+            "place the order",
+            "yes, place the order",
+            "yes place the order",
+            "place it",
+            "proceed",
+        }:
             return ExtractedIntent(intent="confirm_order", confidence=0.98, entities=entities)
-        if re.fullmatch(r"\s*(no|nope|stop|don't|do not|cancel preview|abort)\s*[.!]*\s*", low):
+        if norm_confirm in {
+            "no",
+            "nope",
+            "no, don't place it",
+            "no dont place it",
+            "cancel confirmation",
+            "don't place the order",
+            "dont place the order",
+            "do not place the order",
+            "abort",
+            "stop",
+            "cancel preview",
+        }:
             return ExtractedIntent(intent="deny_order", confidence=0.98, entities=entities)
 
     # Order cancellation / tracking
@@ -192,7 +218,7 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
     if any(p in low for p in ("view cart", "show cart", "what's in my cart", "my cart")):
         return ExtractedIntent(intent="view_cart", confidence=0.95, entities=entities)
 
-    # Removal / replacement / cheaper / quantity modification
+    # Removal / replacement / cheaper / milder / quantity modification
     if re.search(r"\b(remove|delete)\b", low):
         entities.relative_reference = text
         return ExtractedIntent(intent="item_remove", confidence=0.92, entities=entities)
@@ -202,6 +228,21 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
     if any(p in low for p in ("cheaper", "lower price", "less expensive", "affordable")):
         entities.relative_reference = text
         return ExtractedIntent(intent="cheaper_alternative", confidence=0.90, entities=entities)
+    if re.search(r"\b(less spicy|not spicy|low spice|milder)\b", low) and not re.search(r"\b(?:from|at)\s+", low):
+        entities.spice_max = 1
+        entities.relative_reference = "milder_alternative"
+        return ExtractedIntent(intent="dish_replace", confidence=0.90, entities=entities)
+    if re.fullmatch(r"\s*(?:add\s+)?(?:(\d+|one|two|three|four|five)\s+)?more\s*[.!]*\s*", low) or re.fullmatch(
+        r"\s*add\s+another(?:\s+one)?\s*[.!]*\s*", low
+    ):
+        m_more = re.search(r"\b(\d+|one|two|three|four|five)\b", low)
+        delta = 1
+        if m_more:
+            raw_d = m_more.group(1)
+            delta = int(raw_d) if raw_d.isdigit() else _WORD_NUMBERS.get(raw_d, 1)
+        entities.quantity = delta
+        entities.relative_reference = "increment_last_dish"
+        return ExtractedIntent(intent="quantity_modify", confidence=0.93, entities=entities)
     if re.search(r"\bmake it\b", low) or (
         entities.quantity is not None
         and not any(v in low for v in ("add", "order", "get", "want", "give", "bring"))
@@ -293,6 +334,8 @@ def _build_intent_prompt(message: str, has_pending_confirmation: bool) -> str:
         "Separate restaurant_query from dish_query (e.g. 'order biryani from tiffin express' -> "
         "intent='dish_search', dish_query='biryani', restaurant_query='tiffin express'). "
         "Never put the entire raw sentence into dish_query. "
+        "For 'less spicy', 'mild', or 'not spicy' requests, set spice_max=1 and use intent='dish_replace' when modifying an existing item. "
+        "For candidate selection ('select 1', 'the first one', 'the second one'), set intent='dish_search' and relative_reference='candidate:<N>'. "
         "Never invent restaurant IDs, dish IDs, prices, order IDs, or confirmation tokens. "
         "Never authorize an order. "
         f"User message: {message!r}"

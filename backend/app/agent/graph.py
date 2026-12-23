@@ -248,6 +248,8 @@ _EXPLICIT_CONFIRM_PHRASES: frozenset[str] = frozenset(
         "confirm order",
         "go ahead",
         "place the order",
+        "yes, place the order",
+        "yes place the order",
         "place it",
         "proceed",
     }
@@ -353,7 +355,7 @@ def node_load_profile(state: GenieState) -> dict[str, Any]:
 def node_extract_intent(state: GenieState) -> dict[str, Any]:
     settings = get_settings()
     has_pending = bool(state.get("pending_confirmation_id"))
-    extracted, _source = extract_intent_with_provider(
+    extracted, source = extract_intent_with_provider(
         state.get("user_message") or "",
         has_pending_confirmation=has_pending,
         provider=settings.llm_provider,
@@ -363,6 +365,18 @@ def node_extract_intent(state: GenieState) -> dict[str, Any]:
         temperature=settings.llm_temperature,
         timeout_seconds=settings.llm_timeout_seconds,
         max_retries=settings.llm_max_retries,
+    )
+    logger.info(
+        "agent.extract_intent.provider",
+        extra={
+            "component": "agent",
+            "thread_id": state.get("thread_id"),
+            "trace_id": state.get("trace_id"),
+            "intent_source": source,
+            "llm_provider": settings.llm_provider,
+            "llm_model": settings.llm_model if source.startswith("llm:") else None,
+            "intent": extracted.intent,
+        },
     )
     trace = _record_trace(state, node="extract_intent", outcome="ok")
     return {
@@ -719,9 +733,10 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
 
 def node_modify_cart(state: GenieState) -> dict[str, Any]:
     entities = state.get("entities") or {}
-    target_qty = entities.get("quantity")
+    rel_ref = entities.get("relative_reference") or ""
+    delta_or_target = int(entities.get("quantity") or 0)
     selected = state.get("selected_dishes") or []
-    if not selected or not target_qty:
+    if not selected or not delta_or_target:
         return {
             "workflow_status": "clarifying",
             "requires_clarification": True,
@@ -741,7 +756,12 @@ def node_modify_cart(state: GenieState) -> dict[str, Any]:
             current_qty = int(item["quantity"])
             break
 
-    delta = int(target_qty) - current_qty
+    if rel_ref == "increment_last_dish":
+        delta = delta_or_target
+        target_qty = current_qty + delta
+    else:
+        target_qty = delta_or_target
+        delta = target_qty - current_qty
     if delta <= 0:
         return {
             "cart_snapshot": cart_data,

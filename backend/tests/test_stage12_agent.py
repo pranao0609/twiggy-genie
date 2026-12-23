@@ -900,3 +900,120 @@ def test_stage12_multiturn_filter_persistence(
     assert "R076" in r4_override.json()["assistant_reply"]
     assert "Rs. 228" in r4_override.json()["assistant_reply"]
     assert "Rs. 286" not in r4_override.json()["assistant_reply"]
+
+
+def test_stage12_qa_regressions_add_more_milder_and_delayed_confirm(
+    client: TestClient,
+) -> None:
+    """Regressions from live QA Scenarios C3, D3, and I2/I3."""
+    _, headers_veg = _eval_user(client, diet="veg", allergens=[], city="Hyderabad", budget=5000)
+
+    r_add = client.post("/api/agent/chat", headers=headers_veg, json={"message": "Add D1879"})
+    assert r_add.status_code == 200
+    tid = r_add.json()["thread_id"]
+    assert r_add.json()["workflow_status"] == "cart_updated"
+
+    # C2: "Make it two." -> qty 2
+    r_two = client.post("/api/agent/chat", headers=headers_veg, json={"thread_id": tid, "message": "Make it two."})
+    assert r_two.status_code == 200
+    assert "qty 2" in r_two.json()["assistant_reply"].lower()
+
+    # C3: "Add one more." -> qty 3 (must NOT search for literal dish 'more')
+    r_more = client.post("/api/agent/chat", headers=headers_veg, json={"thread_id": tid, "message": "Add one more."})
+    assert r_more.status_code == 200
+    assert r_more.json()["workflow_status"] == "cart_updated"
+    assert "qty 3" in r_more.json()["assistant_reply"].lower()
+    cart_items = client.get("/api/cart", headers=headers_veg).json()["items"]
+    assert [(i["dish_id"], i["quantity"]) for i in cart_items] == [("D1879", 3)]
+
+    # D3: "Make the biryani less spicy." -> offers milder alternatives check, never searches 'make biryani'
+    r_mild = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": tid, "message": "Make the biryani less spicy."},
+    )
+    assert r_mild.status_code == 200
+    assert "make biryani" not in r_mild.json()["assistant_reply"].lower()
+
+    # I1/I2/I3: Preview -> "Maybe later." (keeps preview) -> "Yes, place the order." (places order)
+    r_prev = client.post("/api/agent/chat", headers=headers_veg, json={"thread_id": tid, "message": "Checkout."})
+    assert r_prev.status_code == 200
+    assert r_prev.json()["interrupted"] is True
+
+    r_later = client.post("/api/agent/chat", headers=headers_veg, json={"thread_id": tid, "message": "Maybe later."})
+    assert r_later.status_code == 200
+    assert r_later.json()["workflow_status"] == "awaiting_confirmation"
+    assert r_later.json()["pending_preview"] is not None
+
+    r_confirm = client.post(
+        "/api/agent/chat",
+        headers=headers_veg,
+        json={"thread_id": tid, "message": "Yes, place the order."},
+    )
+    assert r_confirm.status_code == 200
+    assert r_confirm.json()["workflow_status"] == "order_placed"
+    assert r_confirm.json()["current_order"]["order_id"]
+
+
+def test_eta_consistency_same_restaurant_and_address(
+    client: TestClient,
+) -> None:
+    """Discovery uses min(prep_minutes) of matching dishes; cart/preview/order use max(prep_minutes) of selected dishes.
+
+    With the exact same restaurant (R076) and saved default address (Work: 45 HITEC City),
+    cart_eta - discovery_eta must equal D1879.prep_minutes - min_veg_prep_minutes (25 - 10 = 15).
+    """
+    r_signup = client.post(
+        "/api/auth/signup",
+        json={
+            "email": "eta_check_r076@example.com",
+            "password": "QaPassword123!",
+            "full_name": "ETA Tester",
+            "city": "Hyderabad",
+            "diet": "veg",
+            "allergens": [],
+            "budget_inr": 5000,
+        },
+    )
+    assert r_signup.status_code == 201
+    headers = {"Authorization": f"Bearer {r_signup.json()['token']}"}
+
+    r_addr = client.post(
+        "/api/addresses",
+        headers=headers,
+        json={
+            "label": "Work",
+            "street_line": "45 HITEC City",
+            "city": "Hyderabad",
+            "lat": 17.4435,
+            "lng": 78.3772,
+            "set_default": True,
+        },
+    )
+    assert r_addr.status_code == 201
+
+    r_disc = client.get(
+        "/api/restaurants",
+        headers=headers,
+        params={"city": "Hyderabad", "query": "Tiffin Express 76", "only_open": "true"},
+    )
+    assert r_disc.status_code == 200
+    r076 = next(it for it in r_disc.json()["items"] if it["id"] == "R076")
+    disc_eta = r076["eta_minutes"]
+    min_prep = min(d["prep_minutes"] for d in r076["matching_dishes"])
+
+    r_cart = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"dish_id": "D1879", "quantity": 1},
+    )
+    assert r_cart.status_code == 200
+    cart_eta = r_cart.json()["eta_minutes"]
+    d1879_prep = r_cart.json()["items"][0]["prep_minutes"]
+
+    # Same travel time from Work address; difference is purely dish prep time (25 - 10 = 15 min)
+    assert cart_eta - disc_eta == d1879_prep - min_prep
+
+    r_prev = client.post("/api/orders/preview", headers=headers, json={})
+    assert r_prev.status_code == 200
+    assert r_prev.json()["eta_minutes"] == cart_eta
