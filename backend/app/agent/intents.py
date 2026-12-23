@@ -218,6 +218,35 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
     if any(p in low for p in ("view cart", "show cart", "what's in my cart", "my cart")):
         return ExtractedIntent(intent="view_cart", confidence=0.95, entities=entities)
 
+    # Explicit lasting preference updates ("I prefer less spicy food", "I don't like Seafood anymore")
+    if re.search(
+        r"\b(?:i\s+(?:prefer|don'?t\s+like|do\s+not\s+like|stopped\s+liking|no\s+longer\s+like))\b",
+        low,
+    ):
+        if re.search(r"\b(?:less\s+spicy|not\s+spicy|low\s+spice|mild|very\s+spicy)\b", low):
+            entities.spice_max = 1
+            return ExtractedIntent(intent="preference_update", confidence=0.94, entities=entities)
+        if entities.cuisine:
+            entities.relative_reference = "dislike_cuisine" if "like" in low else "prefer_cuisine"
+            return ExtractedIntent(intent="preference_update", confidence=0.92, entities=entities)
+
+    # Reorder / usual / similar to last completed order
+    if any(
+        p in low
+        for p in (
+            "my usual",
+            "order my usual",
+            "same as last",
+            "last order",
+            "previous order",
+            "reorder",
+        )
+    ):
+        rest_query, _, _ = _extract_restaurant_clause(text)
+        if rest_query:
+            entities.restaurant_query = rest_query
+        return ExtractedIntent(intent="reorder_usual", confidence=0.94, entities=entities)
+
     # Removal / replacement / cheaper / milder / quantity modification
     if re.search(r"\b(remove|delete)\b", low):
         entities.relative_reference = text
@@ -335,6 +364,8 @@ def _build_intent_prompt(message: str, has_pending_confirmation: bool) -> str:
         "intent='dish_search', dish_query='biryani', restaurant_query='tiffin express'). "
         "Never put the entire raw sentence into dish_query. "
         "For 'less spicy', 'mild', or 'not spicy' requests, set spice_max=1 and use intent='dish_replace' when modifying an existing item. "
+        "For 'order my usual' or 'like my last order', use intent='reorder_usual' (with restaurant_query if named). "
+        "For lasting preference corrections like 'I don't like very spicy food anymore' or 'I prefer less spicy food', use intent='preference_update'. "
         "For candidate selection ('select 1', 'the first one', 'the second one'), set intent='dish_search' and relative_reference='candidate:<N>'. "
         "Never invent restaurant IDs, dish IDs, prices, order IDs, or confirmation tokens. "
         "Never authorize an order. "

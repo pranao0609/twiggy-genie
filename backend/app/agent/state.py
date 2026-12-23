@@ -24,6 +24,8 @@ IntentType = Literal[
     "deny_order",
     "cancel_order",
     "track_order",
+    "reorder_usual",
+    "preference_update",
     "ambiguous",
 ]
 

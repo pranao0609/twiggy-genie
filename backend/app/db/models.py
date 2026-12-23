@@ -14,6 +14,7 @@ from sqlalchemy import (
     DateTime,
     Double,
     Enum,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -436,6 +437,9 @@ class UserPreference(Base):
     __tablename__ = "user_preferences"
     __table_args__ = (
         UniqueConstraint("user_id", "pref_key", name="uq_user_pref_key"),
+        CheckConstraint("confidence IS NULL OR (confidence >= 0 AND confidence <= 1)", name="confidence_range"),
+        CheckConstraint("evidence_count >= 0", name="evidence_count_nonneg"),
+        Index("idx_user_preferences_user_source", "user_id", "source"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -445,6 +449,10 @@ class UserPreference(Base):
     pref_key: Mapped[str] = mapped_column(String(64), nullable=False)
     pref_value: Mapped[dict[str, Any] | list[Any] | str | int | float | bool] = mapped_column(JSONB, nullable=False)
     source: Mapped[str] = mapped_column(String(32), nullable=False)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )

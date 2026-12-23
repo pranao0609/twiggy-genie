@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import sessionmaker
 
-from app.api import agent, auth, cart, catalogue, eval_token, health, orders, profile
+from app.api import agent, auth, cart, catalogue, eval_token, health, orders, preferences, profile
 from app.core.config import get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
@@ -80,6 +80,7 @@ def create_app() -> FastAPI:
     app.include_router(profile.router)
     app.include_router(catalogue.router)
     app.include_router(cart.router)
+    app.include_router(preferences.router)
     app.include_router(orders.router)
     app.include_router(agent.router)
 

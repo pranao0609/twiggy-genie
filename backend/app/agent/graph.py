@@ -26,6 +26,8 @@ from app.agent.mcp_adapter import GenieMcpAdapter, McpToolCallError
 from app.agent.state import GenieState
 from app.core.config import get_settings
 from app.db.models import User
+from app.schemas.preferences import UpdatePreferencesRequest
+from app.services import preference_service
 from app.services.profile_service import get_user_profile
 
 logger = logging.getLogger("twiggy_genie.agent")
@@ -459,6 +461,10 @@ def _route_after_intent(state: GenieState) -> str:
         return "track_order"
     if intent == "cancel_order":
         return "cancel_order"
+    if intent == "reorder_usual":
+        return "reorder_usual"
+    if intent == "preference_update":
+        return "preference_update"
     return "clarify"
 
 
@@ -1107,6 +1113,126 @@ def node_cancel_order(state: GenieState) -> dict[str, Any]:
     }
 
 
+def node_reorder_usual(state: GenieState) -> dict[str, Any]:
+    """Retrieve and safely revalidate the user's most recent completed order (never auto-adds)."""
+    _emit_status("preference_memory", "Retrieving your preference memory and order history")
+    rt = _get_runtime()
+    entities = state.get("entities") or {}
+    rest_query = (entities.get("restaurant_query") or "").strip() or None
+
+    matched_rest_id: str | None = None
+    if rest_query:
+        if _RESTAURANT_ID_RE.match(rest_query.upper()):
+            matched_rest_id = rest_query.upper()
+        else:
+            # Resolve restaurant strictly from the user's own completed orders
+            hist = preference_service.get_completed_order_history(rt.db, rt.user, limit=50)
+            q_norm = _normalize_text(rest_query)
+            q_tokens = set(q_norm.split())
+            for h in hist:
+                r_norm = _normalize_text(h.restaurant_name)
+                if r_norm == q_norm or q_tokens.issubset(set(r_norm.split())):
+                    matched_rest_id = h.restaurant_id
+                    break
+            if matched_rest_id is None:
+                _emit_status("preference_memory", "No matching completed order found", status="completed")
+                return {
+                    "workflow_status": "clarifying",
+                    "requires_clarification": True,
+                    "assistant_reply": f"I couldn't find any completed orders from '{rest_query}' in your history.",
+                    "tool_trace": _record_trace(state, node="reorder_usual", outcome="ok"),
+                }
+
+    row = preference_service.get_most_recent_completed_order(rt.db, rt.user, restaurant_id=matched_rest_id)
+    if row is None:
+        _emit_status("preference_memory", "No completed order history found", status="completed")
+        return {
+            "workflow_status": "clarifying",
+            "requires_clarification": True,
+            "assistant_reply": "You don't have any completed orders yet. What dish or cuisine would you like to order?",
+            "tool_trace": _record_trace(state, node="reorder_usual", outcome="ok"),
+        }
+
+    order, rest, _, _, _ = row
+    _emit_status("preference_memory", "Revalidating previous order against current safety policies")
+    orderable, eligible, blocked = preference_service.revalidate_historical_order_items(rt.db, rt.user, row)
+
+    if not orderable:
+        _emit_status("preference_memory", "Previous restaurant is currently closed", status="completed")
+        return {
+            "selected_restaurant": {"id": rest.id, "name": rest.name, "city": rest.city, "cuisine": rest.cuisine, "is_open": False},
+            "menu_candidates": [],
+            "workflow_status": "clarifying",
+            "requires_clarification": True,
+            "assistant_reply": (
+                f"I found your previous order from {rest.name} ({rest.id}), but it is currently closed or unavailable. "
+                "Would you like me to search similar open restaurants?"
+            ),
+            "tool_trace": _record_trace(state, node="reorder_usual", outcome="ok"),
+        }
+
+    lines = [f"I found your previous completed order from {rest.name} ({rest.id}, Rs. {order.grand_total_inr}):"]
+    if eligible:
+        for idx, d in enumerate(eligible[:5], start=1):
+            lines.append(f"{idx}. {d['id']}: {d['name']} (Rs. {d['price_inr']}, spice {d['spice_level']})")
+        lines.append("Would you like to add any of these items? (Reply e.g. 'select 1' — nothing has been added yet.)")
+    else:
+        lines.append("None of the items from that order meet your current dietary, allergen, or availability rules.")
+    if blocked:
+        blocked_desc = ", ".join(f"{b['name']} ({b['reason']})" for b in blocked[:5])
+        lines.append(f"Excluded due to current rules/availability: {blocked_desc}.")
+
+    _emit_status("preference_memory", "Preference memory lookup completed", status="completed")
+    return {
+        "selected_restaurant": {"id": rest.id, "name": rest.name, "city": rest.city, "cuisine": rest.cuisine, "is_open": True},
+        "menu_candidates": eligible[:5],
+        "workflow_status": "clarifying",
+        "requires_clarification": True,
+        "assistant_reply": "\n".join(lines),
+        "tool_trace": _record_trace(state, node="reorder_usual", outcome="ok"),
+    }
+
+
+def node_preference_update(state: GenieState) -> dict[str, Any]:
+    """Persist explicit lasting preference corrections (never modifies profile safety rules)."""
+    _emit_status("preference_update", "Updating your saved preference memory")
+    rt = _get_runtime()
+    entities = state.get("entities") or {}
+    rel_ref = entities.get("relative_reference") or ""
+
+    updates: dict[str, Any] = {}
+    summary_parts: list[str] = []
+    if entities.get("spice_max") is not None:
+        updates["preferred_spice_max"] = int(entities["spice_max"])
+        summary_parts.append(f"max preferred spice level to {entities['spice_max']}")
+    if entities.get("cuisine"):
+        if rel_ref == "dislike_cuisine":
+            updates["disliked_cuisines"] = [entities["cuisine"]]
+            summary_parts.append(f"added '{entities['cuisine']}' to disliked cuisines")
+        else:
+            updates["preferred_cuisines"] = [entities["cuisine"]]
+            summary_parts.append(f"added '{entities['cuisine']}' to preferred cuisines")
+
+    if not updates:
+        return {
+            "workflow_status": "clarifying",
+            "requires_clarification": True,
+            "assistant_reply": "Which preference would you like me to save (for example, spice level or cuisine preference)?",
+            "tool_trace": _record_trace(state, node="preference_update", outcome="ok"),
+        }
+
+    preference_service.update_explicit_preferences(rt.db, rt.user, UpdatePreferencesRequest(**updates))
+    _emit_status("preference_update", "Explicit preference saved (overrides inferred memory)", status="completed")
+    return {
+        "workflow_status": "idle",
+        "assistant_reply": (
+            f"Got it — I saved your preference update ({', '.join(summary_parts)}). "
+            "Your explicit preferences take precedence over inferred order history, while current profile dietary/allergen rules remain enforced."
+        ),
+        "tool_trace": _record_trace(state, node="preference_update", outcome="ok"),
+    }
+
+
 def build_genie_graph(checkpointer: MemorySaver | None = None):
     graph = StateGraph(GenieState)
     graph.add_node("load_profile", node_load_profile)
@@ -1124,6 +1250,8 @@ def build_genie_graph(checkpointer: MemorySaver | None = None):
     graph.add_node("place_order", node_place_order)
     graph.add_node("track_order", node_track_order)
     graph.add_node("cancel_order", node_cancel_order)
+    graph.add_node("reorder_usual", node_reorder_usual)
+    graph.add_node("preference_update", node_preference_update)
 
     graph.add_edge(START, "load_profile")
     graph.add_edge("load_profile", "extract_intent")
@@ -1142,6 +1270,8 @@ def build_genie_graph(checkpointer: MemorySaver | None = None):
             "handle_confirmation": "handle_confirmation",
             "track_order": "track_order",
             "cancel_order": "cancel_order",
+            "reorder_usual": "reorder_usual",
+            "preference_update": "preference_update",
         },
     )
     graph.add_edge("preview_order", "confirm_interrupt")
@@ -1162,6 +1292,8 @@ def build_genie_graph(checkpointer: MemorySaver | None = None):
         "place_order",
         "track_order",
         "cancel_order",
+        "reorder_usual",
+        "preference_update",
     ):
         graph.add_edge(node, END)
 
