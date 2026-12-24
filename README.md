@@ -2,7 +2,49 @@
 
 MCP-native AI food-ordering assistant built for the **India AI Open Round 2 — AI Engineer (Build)** competition.
 
-> **Current Status:** Stages 0–5 complete in a clean `frontend/` + `backend/` monorepo (dataset audit, system architecture, PostgreSQL 17 backend foundation, Alembic migrations through `0004_revoked_tokens`, dataset seeder, Argon2id auth, server-side logout, user profiles, `POST /api/eval/token`, Restaurant & Menu Catalogue API `M2`, Ruff lint setup, and Next.js frontend with live backend health check). Stage 6+ features (carts, orders, `/mcp` tools, LangGraph agent) are not yet implemented.
+> **Current Status:** Complete local verified build through **Stage 19.1.1** (`256` backend tests passing, `40/40` Stage 18 deterministic eval with `0.00%` violations, `15/15` adversarial passed, `12` redesigned Next.js `15.5.31` routes browser-verified across desktop/tablet/mobile with `38` screenshots, `7/7` live browser-to-Groq turns correlated). **Public Render deployment is prepared (`render.yaml`, `backend/Dockerfile`) and awaiting billing/provisioning approval (Stage 20).**
+
+---
+
+## Feature Status Matrix
+
+| Feature | Status |
+| --- | --- |
+| M1 Authentication, profiles, addresses, `/api/eval/token` | **Implemented & verified** |
+| M2 Commerce API, search, ETA, menus, carts, orders, simulator | **Implemented & verified** |
+| M3 Exact 8 MCP tools over Streamable HTTP (`/mcp/`, Bearer auth) | **Implemented & verified locally** |
+| M4 LangGraph Genie agent (Groq `openai/gpt-oss-120b` + deterministic fallback) | **Implemented & verified** |
+| M5 Dietary, allergen, budget, prompt-injection & high-value (`> ₹2,000`) guardrails | **Implemented & verified** |
+| M6 Stage 18 evaluation framework (`eval_20261224T072809Z_d49968`) | **40/40 (100%), 0% violations, 15/15 adversarial** |
+| G1 SSE streaming replies & tool trace | **Implemented & verified** |
+| G2 Persistent preference memory | **Implemented & verified** |
+| G3 Live order tracking SSE (`Last-Event-ID` replay) | **Implemented & verified** |
+| Bonus: Hinglish & Devanagari Hindi support | **Implemented & verified** |
+| Bonus: Time-of-day recommendations (`Asia/Kolkata`) | **Implemented & verified** |
+| Bonus: Voice ordering / Group ordering / Weather recommendations | **Not implemented** |
+
+## Documentation Links
+
+- **System Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
+- **REST API Reference:** [docs/API.md](docs/API.md)
+- **MCP Setup (Inspector, Cursor, Claude Desktop):** [docs/MCP_SETUP.md](docs/MCP_SETUP.md)
+- **Security & Guardrails:** [docs/SECURITY.md](docs/SECURITY.md)
+- **Evaluation Report (M6):** [docs/EVALUATION.md](docs/EVALUATION.md)
+- **Environment Reference:** [.env.example](.env.example)
+- **Stage 20 Audit & Deployment Readiness:** [`docs/final-verification/`](docs/final-verification/)
+
+## Public Deployment Status ($0 Zero-Cost Architecture)
+- **Target Architecture:**
+  - **Frontend:** Vercel Hobby (Next.js `15.5.31`) — [`frontend/vercel.json`](frontend/vercel.json)
+  - **Backend + MCP (`/mcp/`):** Render Free (FastAPI Docker) — [`render.free.yaml`](render.free.yaml) + [`backend/Dockerfile`](backend/Dockerfile)
+  - **Database:** Neon Free (PostgreSQL 17 serverless, `sslmode=require`)
+  - **LLM:** Groq API free tier (`openai/gpt-oss-120b`, backend-only)
+  - *(Paid always-on Render Blueprint preserved separately at [`render.yaml`](render.yaml).)*
+- **Free-Tier Notice:** Render Free spins down after ~15 minutes of inactivity (typical cold start 30–60s) and Neon Free scales compute to zero when idle. **24/7 uninterrupted uptime is not guaranteed on free tiers.**
+- **Production URLs:** *Pending live provisioning approval (no services created yet).*
+
+## AI Tools Usage Log
+- Built iteratively with AI coding assistance for architecture drafting, test authoring, UI refinement, and documentation verification; all code, database migrations, security policies, and live tests were executed and validated against isolated PostgreSQL 17 and live Groq API calls.
 
 ---
 

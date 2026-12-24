@@ -54,7 +54,7 @@ function makeWelcomeMessage(): ChatMsg {
     role: "assistant",
     content:
       "Hello! What would you like to eat today?\n\nI can help you discover restaurants, compare dishes, manage your cart, and place your order safely.",
-    timestamp: nowClock(),
+    timestamp: "",
   };
 }
 
@@ -197,6 +197,11 @@ export default function GenieChatPage() {
   const [hvToken, setHvToken] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const threadIdRef = useRef<string | null>(null);
+  const updateThreadId = useCallback((next: string | null) => {
+    threadIdRef.current = next;
+    setThreadId(next);
+  }, []);
 
   const syncCartAndHistory = useCallback(async () => {
     const [cartRes, convRes] = await Promise.all([cartApi.get(), agentApi.listConversations()]);
@@ -228,7 +233,7 @@ export default function GenieChatPage() {
   async function restoreConversation(targetThreadId: string) {
     abortRef.current?.abort();
     if (!targetThreadId) {
-      setThreadId(null);
+      updateThreadId(null);
       setHvToken(null);
       setMessages([makeWelcomeMessage()]);
       return;
@@ -243,7 +248,7 @@ export default function GenieChatPage() {
       setError(res.message);
       return;
     }
-    setThreadId(res.data.thread_id);
+    updateThreadId(res.data.thread_id);
     setHvToken(null);
     setMessages(
       res.data.messages.map((m) => ({
@@ -289,7 +294,7 @@ export default function GenieChatPage() {
 
     const res = await agentApi.streamChat(
       {
-        thread_id: threadId,
+        thread_id: threadIdRef.current,
         message: trimmed,
         high_value_approval_token: approvalTokenOverride ?? hvToken,
       },
@@ -297,7 +302,9 @@ export default function GenieChatPage() {
         signal: controller.signal,
         onEvent: (evt) => {
           if (evt.conversation_id) {
-            setThreadId((curr) => curr || evt.conversation_id);
+            if (!threadIdRef.current) {
+              updateThreadId(evt.conversation_id);
+            }
           }
 
           if (evt.type === "cart.updated") {
@@ -325,7 +332,7 @@ export default function GenieChatPage() {
             const placedOrder =
               wfStatus === "order_placed" ? ((evt.data.current_order as OrderDetail | null) || null) : null;
             if (typeof evt.data.thread_id === "string") {
-              setThreadId(evt.data.thread_id);
+              updateThreadId(evt.data.thread_id);
             }
             if (wfStatus === "order_placed" || wfStatus === "idle") {
               setHvToken(null);
@@ -340,6 +347,11 @@ export default function GenieChatPage() {
                       requiresHv,
                       placedOrder,
                       streaming: false,
+                      timeline: (m.timeline || []).map((entry) =>
+                        entry.kind === "status" && entry.status === "running"
+                          ? { ...entry, status: "completed" }
+                          : entry,
+                      ),
                     }
                   : m,
               ),
@@ -356,7 +368,16 @@ export default function GenieChatPage() {
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantMsgId
-                  ? { ...m, content: m.content || errMsg, streaming: false }
+                  ? {
+                      ...m,
+                      content: m.content || errMsg,
+                      streaming: false,
+                      timeline: (m.timeline || []).map((entry) =>
+                        entry.kind === "status" && entry.status === "running"
+                          ? { ...entry, status: "failed" }
+                          : entry,
+                      ),
+                    }
                   : m,
               ),
             );
@@ -435,7 +456,7 @@ export default function GenieChatPage() {
       <div className="row-between">
         <div>
           <h1>Genie Assistant</h1>
-          <p className="muted text-sm">Real-time streaming connected to LangGraph and the 8-tool MCP server.</p>
+          <p className="muted text-sm">Ask naturally in English, Hinglish, or Hindi — every dish is checked against your profile.</p>
         </div>
         <div className="row">
           {conversations.length > 0 && (
@@ -464,7 +485,7 @@ export default function GenieChatPage() {
             className="btn btn-secondary btn-sm"
             onClick={() => {
               abortRef.current?.abort();
-              setThreadId(null);
+              updateThreadId(null);
               setHvToken(null);
               setError(null);
               setMessages([makeWelcomeMessage()]);
@@ -587,7 +608,7 @@ export default function GenieChatPage() {
           <div ref={endRef} />
         </div>
 
-        <div className="row" style={{ padding: "0.5rem 0.85rem", borderTop: "1px solid var(--border)" }}>
+        <div className="chat-prompts-bar">
           {SUGGESTED_PROMPTS.map((p) => (
             <button key={p} type="button" disabled={sending} onClick={() => void sendMessage(p)} className="btn btn-secondary btn-sm">
               {p}

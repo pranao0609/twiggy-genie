@@ -68,6 +68,7 @@ from app.services.cart_service import (
     _invalidate_pending_confirmations,
 )
 from app.services.eta_service import calculate_eta
+from app.services.order_events import publish_order_events_after_commit
 from app.services.pricing_service import compute_cart_pricing
 from app.services.profile_service import resolve_user_location
 from app.services.simulator_service import next_due_timestamp
@@ -800,7 +801,7 @@ def cancel_order(
     order.cancelled_reason = reason
     order.updated_at = eval_now
 
-    db.execute(
+    cancelled_ev = db.scalars(
         pg_insert(OrderStatusEvent)
         .values(
             order_id=order.id,
@@ -811,7 +812,8 @@ def cancel_order(
             created_at=eval_now,
         )
         .on_conflict_do_nothing(index_elements=["order_id", "to_status"])
-    )
+        .returning(OrderStatusEvent)
+    ).first()
     _write_audit(
         db,
         user_id=user.id,
@@ -822,5 +824,7 @@ def cancel_order(
         metadata={"from_status": from_status.value, "reason": reason},
     )
     db.commit()
+    if cancelled_ev is not None:
+        publish_order_events_after_commit([cancelled_ev])
     db.refresh(order)
     return _build_order_detail(db, order)

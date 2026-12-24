@@ -48,8 +48,21 @@ export default function RestaurantsPage() {
   }, [query, city, cuisine, maxPrice, minRating, maxEta, sortBy, onlyOpen, page]);
 
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      const c = new URLSearchParams(window.location.search).get("cuisine");
+      if (c && !cuisine) {
+        setCuisine(c);
+        return;
+      }
+    }
     void load(1);
   }, [city, sortBy, onlyOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (cuisine) {
+      void load(1);
+    }
+  }, [cuisine]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function clearFilters() {
     setQuery("");
@@ -70,7 +83,7 @@ export default function RestaurantsPage() {
       <div className="row-between">
         <div>
           <h1>Explore Restaurants</h1>
-          <p className="muted text-sm">Live availability, Haversine ETA, and profile-aware safety filtering.</p>
+          <p className="muted text-sm">Live availability, estimated delivery time, and profile-aware dietary checks.</p>
         </div>
         <Link href="/genie" className="btn btn-primary btn-sm">Ask Genie</Link>
       </div>
@@ -133,7 +146,7 @@ export default function RestaurantsPage() {
         <>
           <div className="grid-3">
             {items.map((r) => (
-              <Link key={r.id} href={`/restaurants/${r.id}`} className="card form-stack" style={{ gap: "0.5rem" }}>
+              <Link key={r.id} href={`/restaurants/${r.id}`} className="card card-interactive form-stack" style={{ gap: "0.5rem" }}>
                 <div className="row-between">
                   <strong>{r.name}</strong>
                   <span className={r.availability.is_orderable ? "badge badge-green" : "badge badge-red"}>
@@ -141,8 +154,8 @@ export default function RestaurantsPage() {
                   </span>
                 </div>
                 <p className="muted text-sm">{r.cuisine} · {r.city}</p>
-                <div className="row text-xs muted">
-                  <span>Rating {r.rating.toFixed(1)}</span>
+                <div className="row text-xs muted tabular">
+                  <span>★ {r.rating.toFixed(1)}</span>
                   {r.eta_minutes !== null && (
                     <span title="Fastest matching dish: travel time plus shortest prep time. Final ETA depends on selected dishes.">
                       · From {r.eta_minutes} min

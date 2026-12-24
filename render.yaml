@@ -1,0 +1,61 @@
+# Render Blueprint for Twiggy Genie (Stage 20)
+# NOTE: Do NOT apply/provision paid services until billing is reviewed and approved.
+# Target availability window: continuously available through 31 January 2027.
+
+services:
+  - type: web
+    name: twiggy-genie-backend
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    region: singapore
+    plan: starter
+    healthCheckPath: /health
+    preDeployCommand: python -m alembic upgrade head
+    autoDeploy: false
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_URL
+        fromDatabase:
+          name: twiggy-genie-db
+          property: connectionString
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: GROQ_API_KEY
+        sync: false
+      - key: LLM_PROVIDER
+        value: groq
+      - key: LLM_MODEL
+        value: openai/gpt-oss-120b
+      - key: LLM_BASE_URL
+        value: https://api.groq.com/openai/v1
+      - key: ALLOWED_ORIGINS
+        sync: false # Set to exact HTTPS frontend origin, e.g. https://twiggy-genie-frontend.onrender.com
+      - key: MCP_ALLOWED_HOSTS
+        sync: false # Set to exact backend hostname, e.g. twiggy-genie-backend.onrender.com
+
+  - type: web
+    name: twiggy-genie-frontend
+    runtime: node
+    rootDir: frontend
+    region: singapore
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start -- --hostname 0.0.0.0 --port $PORT
+    autoDeploy: false
+    envVars:
+      - key: NODE_VERSION
+        value: 22.22.2
+      - key: NEXT_PUBLIC_API_URL
+        sync: false # Set to exact HTTPS backend origin, e.g. https://twiggy-genie-backend.onrender.com
+
+databases:
+  - name: twiggy-genie-db
+    region: singapore
+    plan: basic-256mb
+    postgresMajorVersion: "17"
+    databaseName: twiggy_genie
+    user: twiggy_genie

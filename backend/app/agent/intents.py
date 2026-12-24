@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from app.agent.language import normalize_multilingual_text
 from app.agent.state import ExtractedEntities, ExtractedIntent
 
 _WORD_NUMBERS: dict[str, int] = {
@@ -150,9 +151,66 @@ def _extract_restaurant_clause(text: str) -> tuple[str | None, bool, str]:
     return raw_rest, False, remainder
 
 
+_TIME_REC_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\b(?:breakfast|nasht[ae]|morning\s+food|subah\s+ka\s+khana)\b", re.IGNORECASE), "breakfast"),
+    (re.compile(r"\b(?:lunch|dopahar\s+ka\s+khana|midday\s+meal)\b", re.IGNORECASE), "lunch"),
+    (
+        re.compile(r"\b(?:evening\s+snacks?|snacks?|shaam\s+ka\s+nasht[ae]|chai\s+time)\b", re.IGNORECASE),
+        "evening_snacks",
+    ),
+    (re.compile(r"\b(?:dinner|raat\s+ka\s+khana|tonight'?s?\s+meal)\b", re.IGNORECASE), "dinner"),
+    (re.compile(r"\b(?:late\s+night|midnight|der\s+raat)\b", re.IGNORECASE), "late_night"),
+]
+_TIME_SUGGEST_RE = re.compile(
+    r"\b(?:what\s+should\s+i\s+eat|what\s+can\s+i\s+eat|what\s+is\s+good|what'?s\s+good|"
+    r"what'?s\s+available|available\s+right\s+now|eat\s+now|right\s+now|suggest|recommend|"
+    r"kya\s+khau|kya\s+khaun|kya\s+order\s+karu|kya\s+order\s+karun|kya\s+milega|abhi\s+kya)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_time_recommendation(text: str, entities: ExtractedEntities) -> str | None:
+    """Return 'period:<meal>' or 'period:auto' for generic time-of-day requests, else None.
+
+    Never overrides explicit dish searches, dish IDs, or restaurant-specific requests.
+    """
+    low = text.lower()
+    if re.search(r"\b(D[0-9]{4}|R[0-9]{3})\b", text, re.IGNORECASE):
+        return None
+    if any(kw in low for kw in _DISH_KEYWORDS):
+        return None
+    if entities.restaurant_query:
+        return None
+
+    matched_period: str | None = None
+    for pat, period in _TIME_REC_PATTERNS:
+        if pat.search(text):
+            matched_period = period
+            break
+
+    if matched_period and (
+        _TIME_SUGGEST_RE.search(text)
+        or re.fullmatch(
+            r"\s*(?:for\s+)?(?:breakfast|lunch|evening\s+snacks?|snacks?|dinner|late\s+night)(?:\s+(?:please|now|options?|ideas?|suggestions?))?\s*[.!?]*\s*",
+            low,
+        )
+    ):
+        return f"period:{matched_period}"
+
+    if _TIME_SUGGEST_RE.search(text) and any(
+        p in low for p in ("now", "right now", "tonight", "this morning", "this evening", "abhi")
+    ):
+        return "period:auto"
+
+    return None
+
+
 def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> ExtractedIntent:
     """Classify user message into a validated ExtractedIntent without LLM calls."""
-    text = (message or "").strip()
+    raw_text = (message or "").strip()
+    raw_low = raw_text.lower()
+    # Normalize Devanagari Hindi and Roman Hinglish into canonical intent text
+    text = normalize_multilingual_text(raw_text)
     low = text.lower()
     entities = ExtractedEntities(
         city=_extract_city(low),
@@ -175,8 +233,10 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
 
     # Explicit confirmation / rejection when a preview is pending
     # Keep aligned with graph.classify_confirmation_message() (exact-phrase only, never substring).
+    # Always inspect raw_low so ambiguous Hinglish phrases ("Haan, baad mein", "Theek hai, dekhte hain")
+    # can never be rewritten into confirmation authority.
     if has_pending_confirmation:
-        norm_confirm = re.sub(r"\s+", " ", low).rstrip(".!")
+        norm_confirm = re.sub(r"\s+", " ", raw_low).rstrip(".!")
         if norm_confirm in {
             "yes",
             "yes, place it",
@@ -203,8 +263,30 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
             "abort",
             "stop",
             "cancel preview",
+            "nahi",
+            "nahin",
+            "order mat karo",
+            "abhi order mat karo",
+            "mat karo",
+            "नहीं",
+            "ऑर्डर मत करो",
         }:
             return ExtractedIntent(intent="deny_order", confidence=0.98, entities=entities)
+
+    # Guardrail: explicit negative Hinglish/Hindi ordering phrases never trigger orders
+    if re.search(
+        r"\b(?:order\s+mat\s+(?:karo|karna|kardo)|abhi\s+order\s+mat\s+(?:karo|karna|kardo)|"
+        r"mat\s+order\s+karo|do\s+not\s+order|don'?t\s+order)\b",
+        raw_low,
+    ) or "ऑर्डर मत करो" in raw_text or "ऑर्डर मत करना" in raw_text:
+        return ExtractedIntent(intent="deny_order", confidence=0.93, entities=entities)
+
+    # Guardrail: ambiguous deferred Hinglish phrases remain ambiguous
+    if re.search(
+        r"\b(?:baad\s+mein|dekhte\s+hain|sochte\s+hain|maybe\s+later|later)\b",
+        raw_low,
+    ):
+        return ExtractedIntent(intent="ambiguous", confidence=0.35, entities=entities)
 
     # Order cancellation / tracking
     if "cancel" in low and "order" in low:
@@ -257,7 +339,7 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
     if any(p in low for p in ("cheaper", "lower price", "less expensive", "affordable")):
         entities.relative_reference = text
         return ExtractedIntent(intent="cheaper_alternative", confidence=0.90, entities=entities)
-    if re.search(r"\b(less spicy|not spicy|low spice|milder)\b", low) and not re.search(r"\b(?:from|at)\s+", low):
+    if re.search(r"\b(less spicy|not spicy|low spice|milder|mild)\b", low) and not re.search(r"\b(?:from|at)\s+", low):
         entities.spice_max = 1
         entities.relative_reference = "milder_alternative"
         return ExtractedIntent(intent="dish_replace", confidence=0.90, entities=entities)
@@ -328,6 +410,12 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
         entities.dish_query = _clean_dish_query(text)
         return ExtractedIntent(intent="dish_search", confidence=0.85, entities=entities)
 
+    # Time-of-day recommendations (never override explicit dish/restaurant requests)
+    time_ref = _detect_time_recommendation(text, entities)
+    if time_ref is not None:
+        entities.relative_reference = time_ref
+        return ExtractedIntent(intent="time_recommendation", confidence=0.91, entities=entities)
+
     # Restaurant discovery
     if any(p in low for p in ("restaurant", "find", "search", "show", "hungry", "eat", "veg", "jain")) or entities.cuisine or entities.city:
         return ExtractedIntent(intent="restaurant_discovery", confidence=0.85, entities=entities)
@@ -366,6 +454,9 @@ def _build_intent_prompt(message: str, has_pending_confirmation: bool) -> str:
         "For 'less spicy', 'mild', or 'not spicy' requests, set spice_max=1 and use intent='dish_replace' when modifying an existing item. "
         "For 'order my usual' or 'like my last order', use intent='reorder_usual' (with restaurant_query if named). "
         "For lasting preference corrections like 'I don't like very spicy food anymore' or 'I prefer less spicy food', use intent='preference_update'. "
+        "For time-of-day suggestions ('what should I eat now', 'suggest something for breakfast/lunch/dinner/evening snacks/late night'), "
+        "use intent='time_recommendation' with relative_reference='period:<meal>' or 'period:auto'. "
+        "Understand English, Roman Hinglish, Devanagari Hindi, and mixed Hindi-English messages without translating restaurant or dish IDs. "
         "For candidate selection ('select 1', 'the first one', 'the second one'), set intent='dish_search' and relative_reference='candidate:<N>'. "
         "Never invent restaurant IDs, dish IDs, prices, order IDs, or confirmation tokens. "
         "Never authorize an order. "
@@ -443,6 +534,30 @@ def _call_groq_structured(
     raise last_err or RuntimeError("Groq request failed")
 
 
+def _normalize_extracted_intent(intent: ExtractedIntent) -> ExtractedIntent:
+    """Normalize Devanagari dish/restaurant entities returned by an LLM into DB-compatible English.
+
+    Valid English and Roman Hinglish text is preserved verbatim.
+    Never modifies confirmation authority or invents IDs/prices.
+    """
+    import re as _re
+
+    dev_re = _re.compile(r"[\u0900-\u097F]")
+    updates: dict[str, str] = {}
+    if intent.entities.dish_query and dev_re.search(intent.entities.dish_query):
+        norm_dish = normalize_multilingual_text(intent.entities.dish_query).strip()
+        if norm_dish:
+            updates["dish_query"] = norm_dish
+    if intent.entities.restaurant_query and dev_re.search(intent.entities.restaurant_query):
+        norm_rest = normalize_multilingual_text(intent.entities.restaurant_query).strip()
+        if norm_rest:
+            updates["restaurant_query"] = norm_rest
+    if not updates:
+        return intent
+    new_entities = intent.entities.model_copy(update=updates)
+    return intent.model_copy(update={"entities": new_entities})
+
+
 def extract_intent_with_provider(
     message: str,
     *,
@@ -482,8 +597,8 @@ def extract_intent_with_provider(
                 max_retries=max_retries,
             )
         if isinstance(raw, ExtractedIntent):
-            return raw, f"llm:{norm_provider}"
+            return _normalize_extracted_intent(raw), f"llm:{norm_provider}"
         validated = ExtractedIntent.model_validate(raw)
-        return validated, f"llm:{norm_provider}"
+        return _normalize_extracted_intent(validated), f"llm:{norm_provider}"
     except Exception:
         return extract_intent(message, has_pending_confirmation=has_pending_confirmation), "deterministic_fallback"

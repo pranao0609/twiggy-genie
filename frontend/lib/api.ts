@@ -255,6 +255,94 @@ export const ordersApi = {
       body: { reason },
       auth: true,
     }),
+  streamStatus: async (
+    orderId: string,
+    options: {
+      lastEventId?: string | null;
+      signal?: AbortSignal;
+      onEvent: (payload: {
+        event_id: string;
+        order_id: string;
+        safe_order_reference: string;
+        status: string;
+        previous_status: string | null;
+        event_timestamp: string;
+        actor: string;
+        note: string | null;
+        message: string;
+        is_terminal: boolean;
+      }) => void;
+    },
+  ): Promise<ApiResult<void> | ApiError> => {
+    const token = getStoredToken();
+    if (!token) {
+      return { ok: false, statusCode: 401, code: "UNAUTHORIZED", message: "Please log in to continue." };
+    }
+    const headers: Record<string, string> = {
+      Accept: "text/event-stream",
+      Authorization: `Bearer ${token}`,
+    };
+    if (options.lastEventId) {
+      headers["Last-Event-ID"] = options.lastEventId;
+    }
+    const startedAt = performance.now();
+    try {
+      const response = await fetch(`${getApiBaseUrl()}/api/orders/${orderId}/stream`, {
+        method: "GET",
+        headers,
+        cache: "no-store",
+        signal: options.signal,
+      });
+      if (response.status === 401) {
+        setStoredToken(null);
+      }
+      if (!response.ok) {
+        return {
+          ok: false,
+          statusCode: response.status,
+          message: `Order stream failed (HTTP ${response.status}).`,
+        };
+      }
+      if (!response.body) {
+        return { ok: false, message: "Streaming body is unavailable." };
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sepIdx = buffer.indexOf("\n\n");
+        while (sepIdx !== -1) {
+          const frame = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          sepIdx = buffer.indexOf("\n\n");
+          const dataLines: string[] = [];
+          for (const rawLine of frame.split("\n")) {
+            const line = rawLine.replace(/\r$/, "");
+            if (!line || line.startsWith(":")) continue;
+            if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+          }
+          if (dataLines.length === 0) continue;
+          try {
+            options.onEvent(JSON.parse(dataLines.join("\n")));
+          } catch {
+            // Skip malformed frame
+          }
+        }
+      }
+      return { ok: true, data: undefined, latencyMs: Math.round(performance.now() - startedAt) };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return { ok: false, code: "ABORTED", message: "Order stream closed." };
+      }
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : "Order stream disconnected.",
+      };
+    }
+  },
 };
 
 export const agentApi = {

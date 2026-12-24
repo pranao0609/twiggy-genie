@@ -3,14 +3,22 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import {
+  BrandMarkIcon,
+  CartIcon,
+  ReceiptIcon,
+  SparkIcon,
+  StoreIcon,
+  UserIcon,
+} from "@/components/Icons";
 import { authApi, getStoredToken, setStoredToken } from "@/lib/api";
 
 const NAV_ITEMS = [
-  { href: "/genie", label: "Genie" },
-  { href: "/restaurants", label: "Restaurants" },
-  { href: "/cart", label: "Cart" },
-  { href: "/orders", label: "Orders" },
-  { href: "/profile", label: "Profile" },
+  { href: "/genie", label: "Genie", Icon: SparkIcon },
+  { href: "/restaurants", label: "Restaurants", Icon: StoreIcon },
+  { href: "/cart", label: "Cart", Icon: CartIcon },
+  { href: "/orders", label: "Orders", Icon: ReceiptIcon },
+  { href: "/profile", label: "Profile", Icon: UserIcon },
 ];
 
 export function Navbar() {
@@ -30,43 +38,66 @@ export function Navbar() {
   }
 
   return (
-    <header className="navbar">
-      <nav className="nav-inner" aria-label="Primary navigation">
-        <Link href="/" className="brand-mark">
-          <span className="brand-dot" aria-hidden="true" />
-          Twiggy Genie
-        </Link>
+    <>
+      <header className="navbar">
+        <nav className="nav-inner" aria-label="Primary navigation">
+          <Link href="/" className="brand-mark">
+            <BrandMarkIcon className="brand-icon" />
+            <span>Twiggy Genie</span>
+          </Link>
 
-        <div className="nav-links">
-          {NAV_ITEMS.map((item) => {
-            const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                className={`nav-link${active ? " nav-link-active" : ""}`}
-              >
-                {item.label}
-              </Link>
-            );
-          })}
+          <div className="nav-links">
+            {NAV_ITEMS.map(({ href, label, Icon }) => {
+              const active = pathname === href || pathname.startsWith(`${href}/`);
+              return (
+                <Link
+                  key={href}
+                  href={href}
+                  aria-current={active ? "page" : undefined}
+                  className={`nav-link${active ? " nav-link-active" : ""}`}
+                >
+                  <Icon width={16} height={16} />
+                  <span>{label}</span>
+                </Link>
+              );
+            })}
+          </div>
 
-          {signedIn ? (
-            <button type="button" onClick={handleLogout} className="btn btn-secondary btn-sm">
-              Logout
-            </button>
-          ) : (
-            <>
-              <Link href="/login" className="btn btn-secondary btn-sm">
-                Log in
-              </Link>
-              <Link href="/signup" className="btn btn-primary btn-sm">
-                Sign up
-              </Link>
-            </>
-          )}
-        </div>
+          <div className="nav-actions">
+            {signedIn ? (
+              <button type="button" onClick={handleLogout} className="btn btn-secondary btn-sm">
+                Log out
+              </button>
+            ) : (
+              <>
+                <Link href="/login" className="btn btn-secondary btn-sm">
+                  Log in
+                </Link>
+                <Link href="/signup" className="btn btn-primary btn-sm">
+                  Sign up
+                </Link>
+              </>
+            )}
+          </div>
+        </nav>
+      </header>
+
+      <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
+        {NAV_ITEMS.map(({ href, label, Icon }) => {
+          const active = pathname === href || pathname.startsWith(`${href}/`);
+          return (
+            <Link
+              key={href}
+              href={href}
+              aria-current={active ? "page" : undefined}
+              className={`mobile-nav-item${active ? " mobile-nav-item-active" : ""}`}
+            >
+              <Icon width={18} height={18} />
+              <span>{label}</span>
+            </Link>
+          );
+        })}
       </nav>
-    </header>
+    </>
   );
 }

@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.constants import OrderStatus
 from app.db.models import Order, OrderStatusEvent
+from app.services.order_events import publish_order_events_after_commit
 
 NEXT_SIMULATOR_TRANSITION: dict[OrderStatus, OrderStatus] = {
     OrderStatus.PLACED: OrderStatus.ACCEPTED,
@@ -80,6 +81,7 @@ def advance_due_orders(
     ).all()
 
     transitions: list[dict[str, str]] = []
+    inserted_events: list[OrderStatusEvent] = []
     for order in due_orders:
         from_status = order.status
         to_status = NEXT_SIMULATOR_TRANSITION.get(from_status)
@@ -102,8 +104,11 @@ def advance_due_orders(
                 created_at=eval_now,
             )
             .on_conflict_do_nothing(index_elements=["order_id", "to_status"])
+            .returning(OrderStatusEvent)
         )
-        db.execute(event_stmt)
+        inserted_ev = db.scalars(event_stmt).first()
+        if inserted_ev is not None:
+            inserted_events.append(inserted_ev)
         transitions.append(
             {
                 "order_id": str(order.id),
@@ -113,4 +118,7 @@ def advance_due_orders(
         )
 
     db.commit()
+    # Publish strictly AFTER commit so rolled-back/failed transitions never emit events.
+    if inserted_events:
+        publish_order_events_after_commit(inserted_events)
     return transitions

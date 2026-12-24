@@ -46,13 +46,13 @@ export default function OrdersPage() {
       ) : (
         <div className="form-stack">
           {orders.map((o) => (
-            <Link key={o.order_id} href={`/orders/${o.order_id}`} className="card row-between">
+            <Link key={o.order_id} href={`/orders/${o.order_id}`} className="card card-interactive row-between">
               <div>
                 <strong>{o.restaurant_name}</strong>
                 <p className="text-xs muted">{formatDateTime(o.created_at)} · {o.delivery_city}</p>
               </div>
               <div className="row">
-                <strong>{formatInr(o.grand_total_inr)}</strong>
+                <strong className="tabular">{formatInr(o.grand_total_inr)}</strong>
                 <span className={orderStatusBadgeClass(o.status)}>{o.status}</span>
               </div>
             </Link>

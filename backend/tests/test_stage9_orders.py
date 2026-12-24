@@ -487,13 +487,13 @@ def test_remediation_gaps_boundary_snapshot_budget_clear_sse_rollback_and_concur
     db_session.expire_all()
     assert db_session.get(Order, snap_order_id).delivery_address_snapshot == "Office: 42 Jubilee Hills, Hyderabad"
 
-    # 2. SSE stream emits terminal status_update for CANCELLED order & closes cleanly
+    # 2. SSE stream emits terminal order.status_changed for CANCELLED order & closes cleanly
     assert client.post(f"/api/orders/{snap_order_id}/cancel", headers=headers).status_code == 200
     with client.stream("GET", f"/api/orders/{snap_order_id}/stream", headers=headers) as stream:
         assert stream.status_code == 200
         body = "".join(stream.iter_text())
-        assert "event: status_update" in body
-        assert '"status": "CANCELLED"' in body
+        assert "event: order.status_changed" in body
+        assert '"status":"CANCELLED"' in body
 
     # 3. API-level 2000 vs 2001 high-value boundary + price_changed on preview
     d76 = db_session.get(Dish, "D0076")

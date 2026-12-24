@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.agent.events import EventEmitter
 from app.agent.intents import extract_intent_with_provider
+from app.agent.language import detect_language, localize_reply
 from app.agent.mcp_adapter import GenieMcpAdapter, McpToolCallError
 from app.agent.state import GenieState
 from app.core.config import get_settings
@@ -29,6 +30,11 @@ from app.db.models import User
 from app.schemas.preferences import UpdatePreferencesRequest
 from app.services import preference_service
 from app.services.profile_service import get_user_profile
+from app.services.time_recommendation_service import (
+    MEAL_PERIOD_LABELS,
+    MealPeriod,
+    recommend_for_time_of_day,
+)
 
 logger = logging.getLogger("twiggy_genie.agent")
 
@@ -404,9 +410,11 @@ def node_load_profile(state: GenieState) -> dict[str, Any]:
 def node_extract_intent(state: GenieState) -> dict[str, Any]:
     _emit_status("extract_intent", "Understanding your request")
     settings = get_settings()
+    raw_message = state.get("user_message") or ""
+    lang = detect_language(raw_message)
     has_pending = bool(state.get("pending_confirmation_id"))
     extracted, source = extract_intent_with_provider(
-        state.get("user_message") or "",
+        raw_message,
         has_pending_confirmation=has_pending,
         provider=settings.llm_provider,
         model=settings.llm_model,
@@ -426,10 +434,12 @@ def node_extract_intent(state: GenieState) -> dict[str, Any]:
             "llm_provider": settings.llm_provider,
             "llm_model": settings.llm_model if source.startswith("llm:") else None,
             "intent": extracted.intent,
+            "language": lang,
         },
     )
     trace = _record_trace(state, node="extract_intent", outcome="ok")
     return {
+        "language": lang,
         "intent": extracted.intent,
         "intent_confidence": extracted.confidence,
         "entities": extracted.entities.model_dump(),
@@ -465,12 +475,20 @@ def _route_after_intent(state: GenieState) -> str:
         return "reorder_usual"
     if intent == "preference_update":
         return "preference_update"
+    if intent == "time_recommendation":
+        return "time_recommendation"
     return "clarify"
 
 
 def node_clarify(state: GenieState) -> dict[str, Any]:
     _emit_status("clarify", "Preparing a clarifying question", status="completed")
-    q = "What cuisine, dish, or dietary style are you in the mood for?"
+    lang = state.get("language") or "en"
+    q = localize_reply(
+        lang,
+        en="What cuisine, dish, or dietary style are you in the mood for?",
+        hinglish="Aap kis cuisine, dish, ya dietary style ke mood mein hain?",
+        hi="आप किस व्यंजन (cuisine), डिश, या डाइटरी स्टाइल को ऑर्डर करना चाहेंगे?",
+    )
     return {
         "workflow_status": "clarifying",
         "requires_clarification": True,
@@ -1068,15 +1086,51 @@ def node_place_order(state: GenieState) -> dict[str, Any]:
 
 def node_track_order(state: GenieState) -> dict[str, Any]:
     _emit_status("track_order", "Tracking order")
+    rt = _get_runtime()
     entities = state.get("entities") or {}
     oid = entities.get("order_id") or (state.get("current_order") or {}).get("order_id")
+
     if not oid:
-        return {
-            "workflow_status": "clarifying",
-            "requires_clarification": True,
-            "assistant_reply": "Please provide the order UUID you would like to track.",
-            "tool_trace": _record_trace(state, node="track_order", outcome="ok"),
-        }
+        # Resolve strictly from the authenticated user's active orders in PostgreSQL.
+        from sqlalchemy import select
+
+        from app.core.constants import OrderStatus
+        from app.db.models import Order
+        from app.services.order_events import safe_order_reference
+
+        active = rt.db.scalars(
+            select(Order)
+            .where(
+                Order.user_id == rt.user.id,
+                Order.status.notin_((OrderStatus.DELIVERED, OrderStatus.CANCELLED)),
+            )
+            .order_by(Order.created_at.desc())
+            .limit(5)
+        ).all()
+        if len(active) == 1:
+            oid = str(active[0].id)
+        elif len(active) > 1:
+            lines = [
+                f"{idx}. {safe_order_reference(o.id)} ({o.status.value}, Rs. {o.grand_total_inr}, ID {o.id})"
+                for idx, o in enumerate(active, start=1)
+            ]
+            return {
+                "workflow_status": "clarifying",
+                "requires_clarification": True,
+                "assistant_reply": (
+                    "You have multiple active orders. Which one would you like to track?\n"
+                    + "\n".join(lines)
+                ),
+                "tool_trace": _record_trace(state, node="track_order", outcome="ok"),
+            }
+        else:
+            return {
+                "workflow_status": "clarifying",
+                "requires_clarification": True,
+                "assistant_reply": "You have no active orders right now. Please provide an order UUID to check a past order.",
+                "tool_trace": _record_trace(state, node="track_order", outcome="ok"),
+            }
+
     order, trace, err = _safe_mcp_call(state, "track_order", "track_order", {"order_id": oid})
     if err:
         return {"workflow_status": "error", "error": err, "assistant_reply": err["message"], "tool_trace": trace}
@@ -1233,6 +1287,87 @@ def node_preference_update(state: GenieState) -> dict[str, Any]:
     }
 
 
+def node_time_recommendation(state: GenieState) -> dict[str, Any]:
+    """Return safe, orderable, time-of-day-aware dish recommendations (never auto-adds)."""
+    _emit_status("time_recommendation", "Finding safe recommendations for this time of day")
+    rt = _get_runtime()
+    lang = state.get("language") or "en"
+    entities = state.get("entities") or {}
+    rel_ref = str(entities.get("relative_reference") or "")
+    requested_period: MealPeriod | None = None
+    valid_periods = set(MEAL_PERIOD_LABELS.keys())
+    if rel_ref.startswith("period:"):
+        candidate = rel_ref.split(":", 1)[1]
+        if candidate in valid_periods:
+            requested_period = candidate  # type: ignore[assignment]
+
+    rec = recommend_for_time_of_day(
+        rt.db,
+        rt.user,
+        requested_period=requested_period,
+        max_price_inr=entities.get("max_price_inr"),
+        limit=5,
+    )
+    labels = MEAL_PERIOD_LABELS[rec.meal_period]
+    period_label = localize_reply(lang, en=labels["en"], hinglish=labels["hinglish"], hi=labels["hi"])
+    _emit_status("time_recommendation", f"Ready: {labels['en']} recommendations", status="completed")
+
+    if not rec.candidates:
+        msg = localize_reply(
+            lang,
+            en=(
+                f"I couldn't find safe, currently orderable {labels['en']} dishes "
+                "matching your profile and budget."
+            ),
+            hinglish=(
+                f"Aapki profile aur budget ke hisaab se abhi {labels['hinglish']} ke liye "
+                "koi safe aur orderable dish nahi mili."
+            ),
+            hi=(
+                f"आपकी प्रोफ़ाइल और बजट के अनुसार अभी {labels['hi']} के लिए "
+                "कोई सुरक्षित और उपलब्ध डिश नहीं मिली।"
+            ),
+        )
+        return {
+            "menu_candidates": [],
+            "workflow_status": "clarifying",
+            "requires_clarification": True,
+            "assistant_reply": msg,
+            "tool_trace": _record_trace(state, node="time_recommendation", outcome="ok"),
+        }
+
+    lines = [
+        f"{idx}. {d['id']}: {d['name']} — {d['restaurant_name']} (Rs. {d['price_inr']}, spice {d['spice_level']}, prep {d['prep_minutes']}m)"
+        for idx, d in enumerate(rec.candidates, start=1)
+    ]
+    joined = "\n".join(lines)
+    reply = localize_reply(
+        lang,
+        en=(
+            f"Safe {period_label} recommendations ({rec.local_time_iso}, {rec.timezone}):\n"
+            f"{joined}\n"
+            "Nothing has been added to your cart. Reply e.g. 'select 1' or 'Add <Dxxxx>' to choose a dish."
+        ),
+        hinglish=(
+            f"{period_label} ke liye safe options ({rec.local_time_iso}, {rec.timezone}):\n"
+            f"{joined}\n"
+            "Abhi cart mein kuch add nahi kiya gaya hai. Choose karne ke liye 'select 1' ya 'Add <Dxxxx>' likhein."
+        ),
+        hi=(
+            f"{period_label} के लिए सुरक्षित सुझाव ({rec.local_time_iso}, {rec.timezone}):\n"
+            f"{joined}\n"
+            "अभी कार्ट में कुछ नहीं जोड़ा गया है। चुनने के लिए 'select 1' या 'Add <Dxxxx>' लिखें।"
+        ),
+    )
+    return {
+        "menu_candidates": rec.candidates,
+        "workflow_status": "clarifying",
+        "requires_clarification": True,
+        "assistant_reply": reply,
+        "tool_trace": _record_trace(state, node="time_recommendation", outcome="ok"),
+    }
+
+
 def build_genie_graph(checkpointer: MemorySaver | None = None):
     graph = StateGraph(GenieState)
     graph.add_node("load_profile", node_load_profile)
@@ -1252,6 +1387,7 @@ def build_genie_graph(checkpointer: MemorySaver | None = None):
     graph.add_node("cancel_order", node_cancel_order)
     graph.add_node("reorder_usual", node_reorder_usual)
     graph.add_node("preference_update", node_preference_update)
+    graph.add_node("time_recommendation", node_time_recommendation)
 
     graph.add_edge(START, "load_profile")
     graph.add_edge("load_profile", "extract_intent")
@@ -1272,6 +1408,7 @@ def build_genie_graph(checkpointer: MemorySaver | None = None):
             "cancel_order": "cancel_order",
             "reorder_usual": "reorder_usual",
             "preference_update": "preference_update",
+            "time_recommendation": "time_recommendation",
         },
     )
     graph.add_edge("preview_order", "confirm_interrupt")
@@ -1294,6 +1431,7 @@ def build_genie_graph(checkpointer: MemorySaver | None = None):
         "cancel_order",
         "reorder_usual",
         "preference_update",
+        "time_recommendation",
     ):
         graph.add_edge(node, END)
 

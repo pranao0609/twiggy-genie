@@ -26,6 +26,7 @@ IntentType = Literal[
     "track_order",
     "reorder_usual",
     "preference_update",
+    "time_recommendation",
     "ambiguous",
 ]
 
@@ -72,6 +73,7 @@ class GenieState(TypedDict, total=False):
     user_id: str  # Server-side context only; never authorization proof
     trace_id: str
     user_message: str
+    language: str | None
     intent: IntentType
     intent_confidence: float
     entities: dict[str, Any]

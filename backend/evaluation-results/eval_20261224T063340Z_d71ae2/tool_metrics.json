@@ -1,0 +1,11 @@
+{
+  "tools": {
+    "search_restaurants": {
+      "calls": 30,
+      "failures": 0,
+      "retries": 0,
+      "total_latency_ms": 4795,
+      "avg_latency_ms": 159.83
+    }
+  }
+}
