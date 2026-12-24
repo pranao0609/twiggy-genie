@@ -1,0 +1,16 @@
+# Never copy secrets, virtualenvs, or caches into production Docker images
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.log
+evaluation-results/
+tests/
