@@ -1017,3 +1017,96 @@ def test_eta_consistency_same_restaurant_and_address(
     r_prev = client.post("/api/orders/preview", headers=headers, json={})
     assert r_prev.status_code == 200
     assert r_prev.json()["eta_minutes"] == cart_eta
+
+
+def test_pune_biryani_offers_local_alternatives_only_on_selection(client: TestClient) -> None:
+    _, headers = _eval_user(client, city="Pune")
+    response = client.post("/api/agent/chat", headers=headers, json={"message": "biryani in pune"})
+    assert response.status_code == 200
+    turn = response.json()
+    reply = turn["assistant_reply"]
+    assert "couldn't find 'biryani'" in reply
+    assert "other options in Pune" in reply
+    assert "1. D" in reply
+    assert all(step["tool_name"] != "add_to_cart" for step in turn["tool_trace"])
+    first_id = reply.split("1. ")[1].split(":")[0]
+    chosen = client.post(
+        "/api/agent/chat", headers=headers, json={"message": "select 1", "thread_id": turn["thread_id"]}
+    ).json()
+    assert chosen["workflow_status"] == "cart_updated"
+    assert first_id in chosen["assistant_reply"]
+
+
+def test_city_search_keeps_price_limit_and_distinguishes_browsing(client: TestClient) -> None:
+    _, headers = _eval_user(client, city="Pune")
+    limited = client.post(
+        "/api/agent/chat", headers=headers, json={"message": "biryani in pune under 1"}
+    ).json()
+    assert "in Pune" in limited["assistant_reply"]
+    assert "select 1" not in limited["assistant_reply"]
+    remote = client.post("/api/agent/chat", headers=headers, json={"message": "biryani in hyderabad"}).json()
+    assert "Biryani" in remote["assistant_reply"]
+    assert "delivery city is Pune" in remote["assistant_reply"]
+    assert "select 1" not in remote["assistant_reply"]
+
+
+def test_dish_search_phrasings() -> None:
+    from app.agent.intents import extract_intent
+
+    for message in ("search for biryani in Pune", "Pune biryani", "biryani Pune", "biryani from Pune"):
+        parsed = extract_intent(message)
+        assert parsed.intent == "dish_search"
+        assert parsed.entities.city == "Pune"
+        assert parsed.entities.dish_query == "biryani"
+    for dish in ("dosa", "pav bhaji", "dal makhani", "gulab jamun"):
+        parsed = extract_intent(f"add {dish} to my cart")
+        assert parsed.intent == "dish_search"
+        assert parsed.entities.dish_query == dish
+    assert extract_intent("show my cart").intent == "view_cart"
+    assert extract_intent("remove dosa from my cart").intent == "item_remove"
+
+
+def test_genie_cart_and_refusal_context(client: TestClient) -> None:
+    _, headers = _eval_user(client, city="Hyderabad")
+    thread_id = None
+
+    def chat(message):
+        nonlocal thread_id
+        response = client.post("/api/agent/chat", headers=headers, json={"message": message, "thread_id": thread_id})
+        assert response.status_code == 200
+        data = response.json()
+        thread_id = data["thread_id"]
+        return data
+
+    options = chat("Mujhe Hyderabad mein veg biryani chahiye")["assistant_reply"]
+    assert "Veg Dum Biryani" in options and "other options" not in options
+    restaurant = options.splitlines()[1].split(" at ")[1].split(" (Rs.")[0]
+    assert chat("Add the first one to my cart")["workflow_status"] == "cart_updated"
+    assert "qty 2" in chat("Ek aur add karo")["assistant_reply"]
+    assert restaurant in chat("Add a drink from this restaurant")["assistant_reply"]
+    assert chat("Preview my order")["interrupted"]
+    assert chat("Nahi, abhi order mat karo")["workflow_status"] == "idle"
+    assert chat("मेरा कार्ट दिखाओ")["workflow_status"] == "browsing"
+    assert chat("Checkout")["interrupted"]
+    assert chat("ऑर्डर मत करो")["workflow_status"] == "idle"
+    result = client.get("/api/orders", headers=headers)
+    assert result.status_code == 200
+    assert not result.json()["items"]
+
+
+def test_genie_cheaper_dinner_keeps_meal_context(client: TestClient) -> None:
+    import re
+
+    _, headers = _eval_user(client, city="Pune")
+    thread_id = None
+    replies = []
+    for message in ("I prefer less spicy food", "What should I eat for dinner?", "Show me something cheaper"):
+        response = client.post("/api/agent/chat", headers=headers, json={"message": message, "thread_id": thread_id})
+        assert response.status_code == 200
+        data = response.json()
+        thread_id = data["thread_id"]
+        replies.append(data["assistant_reply"])
+    assert "saved" in replies[0]
+    assert "dinner" in replies[1] and "dinner" in replies[2]
+    original = int(re.findall(r"Rs\. (\d+)", replies[1])[0])
+    assert max(map(int, re.findall(r"Rs\. (\d+)", replies[2]))) < original

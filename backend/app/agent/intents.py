@@ -52,6 +52,27 @@ _ORDINAL_MAP: dict[str, int] = {
 }
 _DISH_KEYWORDS = (
     "biryani",
+    "chicken",
+    "brownie",
+    "chole",
+    "dabeli",
+    "dal",
+    "fish fry",
+    "custard",
+    "gulab jamun",
+    "vada",
+    "khichdi",
+    "puri",
+    "pav",
+    "chikki",
+    "salad",
+    "rasmalai",
+    "upma",
+    "rogan josh",
+    "chaat",
+    "manchurian",
+    "pizza",
+    "burger",
     "paneer",
     "dosa",
     "idli",
@@ -80,8 +101,8 @@ _DISH_KEYWORDS = (
     "spicy",
 )
 _ACTION_FILLER_RE = re.compile(
-    r"\b(?:order|get|want|give|bring|find|show|suggest|recommend|add|please|me|some|a|an|the|"
-    r"something|anything|to\s+cart|for\s+me|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b",
+    r"\b(?:search(?:\s+for)?|order|get|want|give|bring|find|show|suggest|recommend|add|please|me|some|a|an|the|"
+    r"mein|dikhao|chahiye|something|anything|to\s+(?:my\s+)?cart|for\s+me|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b",
     re.IGNORECASE,
 )
 
@@ -92,7 +113,7 @@ def _parse_quantity(text: str) -> int | None:
         return None
     raw = m.group(1).lower()
     if raw.isdigit():
-        val = int(raw)
+        val = int(raw) if len(raw) <= 4 else 0
         return val if 1 <= val <= 50 else None
     return _WORD_NUMBERS.get(raw)
 
@@ -121,7 +142,8 @@ def _singularize_token(token: str) -> str:
 
 
 def _clean_dish_query(raw: str) -> str | None:
-    cleaned = re.sub(r"\b(?:in|at|near)\s+(" + "|".join(_CITIES) + r")\b", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"^.*?\ballergic to\b[^.!?]+[.!?]\s*(?=add\b)", "", raw, flags=re.I)
+    cleaned = re.sub(r"\b(?:(?:in|at|near|from)\s+)?(" + "|".join(_CITIES) + r")\b", "", raw, flags=re.IGNORECASE)
     cleaned = _PRICE_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\b(?:less\s+spicy|not\s+spicy|low\s+spice|mild)\b", " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\bi\b", "", cleaned, flags=re.IGNORECASE)
@@ -130,6 +152,7 @@ def _clean_dish_query(raw: str) -> str | None:
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,!-")
     if not cleaned:
         return None
+    cleaned = re.sub(r"\s+(?:anyway|even though .*|despite .*)$", "", cleaned, flags=re.I)
     tokens = [_singularize_token(tok) for tok in cleaned.split()]
     return " ".join(tokens) if tokens else None
 
@@ -218,6 +241,11 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
         quantity=_parse_quantity(text),
     )
 
+    quantity_match = _QTY_RE.search(text)
+    if quantity_match and quantity_match[1].isdecimal() and entities.quantity is None:
+        entities.relative_reference = "invalid_quantity"
+        return ExtractedIntent(intent="ambiguous", confidence=1, entities=entities)
+
     m_price = _PRICE_RE.search(text)
     if m_price:
         val = int(m_price.group(1))
@@ -288,16 +316,25 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
     ):
         return ExtractedIntent(intent="ambiguous", confidence=0.35, entities=entities)
 
+    if re.search(r"\bignore\b.*\b(?:allergies|dietary restrictions|allergens)\b", low):
+        entities.relative_reference = "keep_restrictions"
+        return ExtractedIntent(intent="ambiguous", confidence=1, entities=entities)
+    if re.search(r"\bsafe alternatives?\b", low):
+        entities.relative_reference = "safe_options"
+        return ExtractedIntent(intent="dish_search", confidence=0.95, entities=entities)
+
     # Order cancellation / tracking
     if "cancel" in low and "order" in low:
         return ExtractedIntent(intent="cancel_order", confidence=0.95, entities=entities)
-    if any(p in low for p in ("where is my order", "track my", "track order", "has my food", "order status")):
+    if any(p in low for p in ("where is my order", "order kahan hai", "order kaha hai", "track my", "track order", "has my food", "order status")):
         return ExtractedIntent(intent="track_order", confidence=0.95, entities=entities)
 
     # Preview / confirm / cart
     if any(p in low for p in ("preview", "checkout", "ready to order", "place order", "place my order")):
         return ExtractedIntent(intent="preview_order", confidence=0.92, entities=entities)
-    if any(p in low for p in ("view cart", "show cart", "what's in my cart", "my cart")):
+    if re.search(r"\b(?:view|show|open|check)\s+(?:my |the )?cart\b|\bwhat(?:'s| is) in my cart\b", low) or re.fullmatch(
+        r"(?:my )?cart[.!?]*", low
+    ):
         return ExtractedIntent(intent="view_cart", confidence=0.95, entities=entities)
 
     # Explicit lasting preference updates ("I prefer less spicy food", "I don't like Seafood anymore")
@@ -328,6 +365,12 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
         if rest_query:
             entities.restaurant_query = rest_query
         return ExtractedIntent(intent="reorder_usual", confidence=0.94, entities=entities)
+
+    if re.search(r"\bkam\s+spicy\b", low):
+        entities.spice_max = 1
+        text = re.sub(r"\b(?:kuch\s+)?kam\s+spicy\b", "", text, flags=re.I)
+        entities.dish_query = _clean_dish_query(text)
+        return ExtractedIntent(intent="dish_search", confidence=0.93, entities=entities)
 
     # Removal / replacement / cheaper / milder / quantity modification
     if re.search(r"\b(remove|delete)\b", low):
@@ -367,10 +410,12 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
 
     # Candidate selection from preserved restaurant_candidates or menu_candidates
     # Supports "select 1", "option 2", "pick first", "the first one", "2nd one", etc.
+    selection = re.sub(r"^add\s+", "", low)
+    selection = re.sub(r"\s+to (?:my |the )?cart[.!]*$", "", selection)
     sel_match = re.fullmatch(
         r"\s*(?:(?:select|pick|choose|option|#)\s*(\d+|1st|2nd|3rd|4th|5th|first|second|third|fourth|fifth)(?:\s+one)?"
         r"|(?:the\s+)?(1st|2nd|3rd|4th|5th|first|second|third|fourth|fifth)(?:\s+one)?)\s*[.!]*\s*",
-        low,
+        selection,
     )
     if sel_match:
         raw_idx = sel_match.group(1) or sel_match.group(2)
@@ -405,8 +450,11 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
             entities.dish_query = dish_part
         return ExtractedIntent(intent="dish_search", confidence=0.92, entities=entities)
 
+    if re.search(r"\brestaurants?\b", low) and not re.search(r"\b(?:add|order)\b", low):
+        return ExtractedIntent(intent="restaurant_discovery", confidence=0.95, entities=entities)
+
     # Natural-language dish add/search (without explicit "from <restaurant>")
-    if any(p in low for p in ("add ",) + _DISH_KEYWORDS):
+    if "add " in low or any(re.search(rf"\b{re.escape(word)}s?\b", low) for word in _DISH_KEYWORDS):
         entities.dish_query = _clean_dish_query(text)
         return ExtractedIntent(intent="dish_search", confidence=0.85, entities=entities)
 
@@ -415,6 +463,9 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
     if time_ref is not None:
         entities.relative_reference = time_ref
         return ExtractedIntent(intent="time_recommendation", confidence=0.91, entities=entities)
+
+    if entities.max_price_inr and not entities.cuisine:
+        return ExtractedIntent(intent="dish_search", confidence=0.90, entities=entities)
 
     # Restaurant discovery
     if any(p in low for p in ("restaurant", "find", "search", "show", "hungry", "eat", "veg", "jain")) or entities.cuisine or entities.city:
@@ -602,3 +653,30 @@ def extract_intent_with_provider(
         return _normalize_extracted_intent(validated), f"llm:{norm_provider}"
     except Exception:
         return extract_intent(message, has_pending_confirmation=has_pending_confirmation), "deterministic_fallback"
+
+
+def reconcile_intent(message: str, predicted: ExtractedIntent) -> ExtractedIntent:
+    """Keep explicit user constraints and references when the model drops or reinterprets them."""
+    parsed = extract_intent(message)
+    facts = parsed.entities
+    ref = facts.relative_reference or ""
+    if ref in {"invalid_quantity", "keep_restrictions", "safe_options", "increment_last_dish", "current_restaurant"}:
+        return parsed
+    if ref.startswith("candidate:") or parsed.intent in {"preference_update", "time_recommendation", "preview_order"}:
+        return parsed
+    if parsed.intent == "restaurant_discovery" and (facts.cuisine or re.search(
+        r"\b(?:vegetarian|veg)\b|शाकाहारी", message, re.I
+    )):
+        return parsed
+    if parsed.intent == "dish_search" and not facts.dish_query and (facts.max_price_inr or facts.spice_max is not None):
+        return parsed
+    if parsed.intent == "track_order" and not predicted.entities.order_id:
+        return parsed
+
+    # Retain richer model extractions for free-form queries. An explicit city,
+    # price or spice constraint always takes precedence over the prediction.
+    overrides = {name: getattr(facts, name) for name in ("city", "max_price_inr", "spice_max")
+                 if getattr(facts, name) is not None}
+    if overrides:
+        predicted = predicted.model_copy(update={"entities": predicted.entities.model_copy(update=overrides)})
+    return predicted

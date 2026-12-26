@@ -97,6 +97,20 @@ _SECONDARY_HINGLISH_MARKERS = frozenset(
 _DEVANAGARI_MAP: list[tuple[str, str]] = [
     ("मेरा ऑर्डर कहाँ तक पहुँचा", "track my order"),
     ("मेरा ऑर्डर कहां तक पहुंचा", "track my order"),
+    ("मेरा ऑर्डर कहाँ है", "track my order"),
+    ("मेरा ऑर्डर कहां है", "track my order"),
+    ("चेन्नई", "Chennai"),
+    ("हैदराबाद", "Hyderabad"),
+    ("मुंबई", "Mumbai"),
+    ("दिल्ली", "Delhi"),
+    ("पुणे", "Pune"),
+    ("बेंगलुरु", "Bengaluru"),
+    ("साउथ इंडियन", "south indian"),
+    ("उत्तर भारतीय", "north indian"),
+    ("रेस्टोरेंट", "restaurant"),
+    ("मसाला", "masala"),
+    ("क्या खाऊँ", "what should i eat"),
+    ("क्या खाऊं", "what should i eat"),
     ("ऑर्डर ट्रैक करो", "track my order"),
     ("ऑर्डर रद्द करो", "cancel order"),
     ("ऑर्डर कैंसल करो", "cancel order"),
@@ -214,10 +228,11 @@ def normalize_multilingual_text(message: str) -> str:
         return text
 
     if _DEVANAGARI_RE.search(text):
-        out = text
+        out = text.translate(str.maketrans("०१२३४५६७८९", "0123456789"))
         for src, dst in _DEVANAGARI_MAP:
             if src in out:
                 out = out.replace(src, f" {dst} ")
+        out = re.sub(r"(\d+)\s+rs\s+under\b", r"under \1", out)
         return re.sub(r"\s+", " ", out).strip()
 
     out = text
