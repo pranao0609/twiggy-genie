@@ -54,10 +54,9 @@ Connect any Streamable HTTP MCP client to **`https://twiggy-genie-a9sq.onrender.
 ## Public Deployment Status ($0 Zero-Cost Architecture)
 - **Target Architecture:**
   - **Frontend:** Vercel Hobby (Next.js `15.5.31`) — [`frontend/vercel.json`](frontend/vercel.json)
-  - **Backend + MCP (`/mcp/`):** Render Free (FastAPI Docker) — [`render.free.yaml`](render.free.yaml) + [`backend/Dockerfile`](backend/Dockerfile)
-  - **Database:** Neon Free (PostgreSQL 17 serverless, `sslmode=require`)
+  - **Backend + MCP (`/mcp/`):** Render Free (FastAPI Docker) — [`backend/Dockerfile`](backend/Dockerfile)
+  - **Database:** Neon Free (PostgreSQL serverless, `sslmode=require`)
   - **LLM:** Groq API free tier (`openai/gpt-oss-120b`, backend-only)
-  - *(Paid always-on Render Blueprint preserved separately at [`render.yaml`](render.yaml).)*
 - **Free-Tier Notice:** Render Free spins down after ~15 minutes of inactivity (typical cold start 30–60s) and Neon Free scales compute to zero when idle. **24/7 uninterrupted uptime is not guaranteed on free tiers.**
 - **Production URLs:**
   - **Backend Health:** https://twiggy-genie-a9sq.onrender.com/health (**verified live `200 OK`**)
