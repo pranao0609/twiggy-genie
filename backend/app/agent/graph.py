@@ -28,7 +28,7 @@ from app.agent.state import GenieState
 from app.core.config import get_settings
 from app.db.models import User
 from app.schemas.preferences import UpdatePreferencesRequest
-from app.services import preference_service
+from app.services import catalogue_service, preference_service
 from app.services.profile_service import get_user_profile
 from app.services.time_recommendation_service import (
     MEAL_PERIOD_LABELS,
@@ -116,27 +116,33 @@ def _filter_menu_dishes(
     spice_max: int | None = None,
     preserve_order: bool = False,
 ) -> list[dict[str, Any]]:
-    """Filter menu dishes while strictly preserving backend safety_status=='safe'."""
+    """Only safe dishes can become selectable candidates."""
     safe = [d for d in dishes if d.get("safety_status") == "safe"]
     if max_price_inr is not None:
         safe = [d for d in safe if int(d.get("price_inr") or 0) <= max_price_inr]
     if spice_max is not None:
         safe = [d for d in safe if int(d.get("spice_level") or 0) <= spice_max]
 
+    return _match_dish_names(safe, dish_query, preserve_order=preserve_order)
+
+
+def _match_dish_names(
+    dishes: list[dict[str, Any]], dish_query: str | None, *, preserve_order: bool = False
+) -> list[dict[str, Any]]:
+    """Name matching only. May also count excluded dishes for a diagnostic."""
     q_norm = _normalize_text(dish_query or "")
     if not q_norm:
-        safe.sort(key=lambda d: (d.get("price_inr", 0), d.get("id", "")))
-        return safe
+        return sorted(dishes, key=lambda d: (d.get("price_inr", 0), d.get("id", "")))
 
     if q_norm == "spicy":
-        spicy = [d for d in safe if int(d.get("spice_level") or 0) >= 3]
+        spicy = [d for d in dishes if int(d.get("spice_level") or 0) >= 3]
         spicy.sort(key=lambda d: (-int(d.get("spice_level") or 0), d.get("price_inr", 0), d.get("id", "")))
         return spicy
 
     if q_norm in ("drink", "beverage"):
         drinks = [
             d
-            for d in safe
+            for d in dishes
             if any(kw in _normalize_text(str(d.get("name") or "")) for kw in _DRINK_KEYWORDS)
         ]
         drinks.sort(key=lambda d: (d.get("price_inr", 0), d.get("id", "")))
@@ -144,7 +150,7 @@ def _filter_menu_dishes(
 
     q_tokens = [_singularize_word(t) for t in q_norm.split()]
     matched: list[dict[str, Any]] = []
-    for d in safe:
+    for d in dishes:
         name_norm = _normalize_text(str(d.get("name") or ""))
         name_tokens = {_singularize_word(t) for t in name_norm.split()}
         if all(tok in name_tokens for tok in q_tokens):
@@ -152,6 +158,36 @@ def _filter_menu_dishes(
     if not preserve_order:
         matched.sort(key=lambda d: (d.get("price_inr", 0), d.get("id", "")))
     return matched
+
+
+def _restaurant_miss(message: str, trace: list[dict[str, Any]]) -> dict[str, Any]:
+    # Never leave choices from the previous search active after a miss.
+    return {
+        "restaurant_candidates": [],
+        "menu_candidates": [],
+        "selected_restaurant": None,
+        "pending_dish_query": None, "pending_quantity": None,
+        "pending_max_price_inr": None, "pending_spice_max": None,
+        "workflow_status": "clarifying", "requires_clarification": True,
+        "assistant_reply": message, "tool_trace": trace,
+    }
+
+
+def _explain_restaurant_miss(query: str, city: str) -> str:
+    locations = catalogue_service.restaurant_locations(_get_runtime().db, query)
+    matches = _match_restaurant_candidates(locations, query)
+    cities = sorted({r["city"] for r in matches})
+    if not cities:
+        return f"I couldn't find '{query}' in the catalogue. Check the spelling or try another restaurant in {city}."
+    if not any(city.casefold() == c.casefold() for c in cities):
+        return (
+            f"Your delivery city is {city}. I found '{query}' in {', '.join(cities)}, "
+            f"but it isn't available in {city}. Try a local restaurant or update your delivery city in Profile."
+        )
+    return (
+        f"I found '{query}' in {city}, but no dishes meet your dietary and allergy restrictions. "
+        "Try another restaurant."
+    )
 
 
 def _browse_restaurant_menu(
@@ -186,12 +222,15 @@ def _browse_restaurant_menu(
             "tool_trace": prior_trace,
         }
 
-    menu_args: dict[str, Any] = {"restaurant_id": rest_id}
-    if max_price_inr is not None:
-        menu_args["max_price_inr"] = max_price_inr
-    if spice_max is not None:
-        menu_args["spice_max"] = spice_max
+    delivery_city = state.get("city")
+    if delivery_city and rest.get("city") and rest["city"].casefold() != delivery_city.casefold():
+        return _restaurant_miss(
+            f"{rest_name} is in {rest['city']}, but your delivery city is {delivery_city}. "
+            "Choose a local restaurant or update your city in Profile.", prior_trace,
+        )
 
+    # Fetch the full safety-labelled menu to distinguish absent items from excluded ones.
+    menu_args = {"restaurant_id": rest_id}
     m_data, trace, m_err = _safe_mcp_call({**state, "tool_trace": prior_trace}, "select_menu", "get_menu", menu_args)
     if m_err:
         return {"workflow_status": "error", "error": m_err, "assistant_reply": m_err["message"], "tool_trace": trace}
@@ -205,17 +244,30 @@ def _browse_restaurant_menu(
     )
 
     if not matched:
-        if dish_query:
-            msg = f"I couldn't find safe available dishes matching '{dish_query}' at {rest_name} ({rest_id}) for your profile."
-            if state.get("allergens"):
-                msg += " I kept your allergy exclusions in place."
+        target = f"'{dish_query}'" if dish_query else "a dish"
+        available = _filter_menu_dishes(dishes, dish_query=dish_query)
+        if not _match_dish_names(dishes, dish_query):
+            msg = f"{rest_name} ({rest_id}) doesn't have {target} on its menu. Try another dish or restaurant."
+        elif not available:
+            msg = (
+                f"{rest_name} ({rest_id}) lists {target}, but no option meets your dietary and allergy restrictions. "
+                "Try another dish."
+            )
         else:
-            msg = f"I couldn't find safe available dishes at {rest_name} ({rest_id}) for your profile."
+            limits = []
+            if max_price_inr is not None:
+                limits.append(f"₹{max_price_inr} or less")
+            if spice_max is not None:
+                limits.append(f"spice level {spice_max} or lower")
+            msg = (
+                f"{rest_name} ({rest_id}) has {target}, but no eligible option matches "
+                f"{' and '.join(limits)}. Try a different limit or dish."
+            )
         return {
             "selected_restaurant": rest,
             "restaurant_candidates": [],
             "menu_candidates": [],
-            "pending_dish_query": None,
+            "pending_dish_query": dish_query,
             "pending_quantity": qty,
             "pending_max_price_inr": None,
             "pending_spice_max": None,
@@ -429,6 +481,9 @@ def node_extract_intent(state: GenieState) -> dict[str, Any]:
         provider=settings.llm_provider,
         model=settings.llm_model,
         api_key=settings.groq_api_key,
+        fallback_model=settings.groq_fallback_model,
+        gemini_api_key=settings.gemini_api_key,
+        gemini_model=settings.gemini_model,
         base_url=settings.llm_base_url,
         temperature=settings.llm_temperature,
         timeout_seconds=settings.llm_timeout_seconds,
@@ -443,8 +498,12 @@ def node_extract_intent(state: GenieState) -> dict[str, Any]:
             "thread_id": state.get("thread_id"),
             "trace_id": state.get("trace_id"),
             "intent_source": source,
-            "llm_provider": settings.llm_provider,
-            "llm_model": settings.llm_model if source.startswith("llm:") else None,
+            "llm_provider": source.split(":")[1] if source.startswith("llm:") else "deterministic",
+            "llm_model": {
+                "llm:groq": settings.llm_model,
+                "llm:groq:secondary": settings.groq_fallback_model,
+                "llm:gemini": settings.gemini_model,
+            }.get(source),
             "intent": extracted.intent,
             "language": lang,
         },
@@ -675,7 +734,9 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
 
     # 3. Explicitly named restaurant -> resolve restaurant FIRST via search_restaurants, then get_menu
     if rest_query:
-        has_rest_cands = bool(state.get("restaurant_candidates"))
+        previous = state.get("selected_restaurant")
+        same_branch = previous and _match_restaurant_candidates([previous], rest_query)
+        has_rest_cands = bool(state.get("restaurant_candidates") or (same_branch and not dish_query))
         effective_dish = dish_query or (state.get("pending_dish_query") if has_rest_cands else None)
         effective_qty = qty or (int(state.get("pending_quantity") or 1) if has_rest_cands else 1)
         effective_max_price = (
@@ -708,22 +769,46 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
         all_items = s_data.get("items") or []
         matched_rests = _match_restaurant_candidates(all_items, rest_query)
 
+        delivery_city = state.get("city")
+        city = entities.get("city") or delivery_city
+        if delivery_city and city and city.casefold() != delivery_city.casefold():
+            return _restaurant_miss(
+                f"You requested {city}, but your delivery city is {delivery_city}. "
+                "Update your city in Profile or choose a local restaurant.", trace
+            )
         if not matched_rests:
-            return {
-                "restaurant_candidates": [],
-                "menu_candidates": [],
-                "pending_dish_query": effective_dish,
-                "pending_quantity": effective_qty,
-                "pending_max_price_inr": None,
-                "pending_spice_max": None,
-                "workflow_status": "clarifying",
-                "requires_clarification": True,
-                "assistant_reply": (
-                    f"I couldn't find safe available dishes at a restaurant matching '{rest_query}' "
-                    "for your profile. Please check the name or city, or it may have no dishes matching your dietary/allergen restrictions."
-                ),
-                "tool_trace": trace,
-            }
+            return _restaurant_miss(_explain_restaurant_miss(rest_query, city), trace)
+
+        if effective_dish and len(matched_rests) > 1:
+            # A name search returns the matching branches' profile-safe menu items.
+            # Recheck the chosen menu via get_menu before presenting any dishes.
+            serving = [
+                r for r in matched_rests
+                if _filter_menu_dishes(r["matching_dishes"], dish_query=effective_dish)
+            ]
+            open_branches = [r for r in serving if _is_restaurant_orderable(r)]
+            eligible = [
+                r for r in open_branches
+                if _filter_menu_dishes(
+                    r["matching_dishes"], dish_query=effective_dish,
+                    max_price_inr=effective_max_price, spice_max=effective_spice_max,
+                )
+            ]
+            if eligible:
+                matched_rests = eligible
+            elif len(serving) == 1:
+                matched_rests = serving
+            else:
+                if not serving:
+                    reason = "No matching branch has an option that meets your dietary and allergy settings."
+                elif not open_branches:
+                    reason = "The branches serving it are currently closed."
+                else:
+                    reason = "No open branch meets your price and spice limits."
+                return _restaurant_miss(
+                    f"'{effective_dish}' is unavailable at '{rest_query}' in {city}. {reason} Try another dish or restaurant.",
+                    trace,
+                )
 
         if len(matched_rests) > 1:
             top_rests = matched_rests[:5]
@@ -831,7 +916,15 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
     heading = f"I found eligible dishes{subject}{location}:"
     if not candidates:
         target = f"'{dish_query}'" if dish_query else "any dishes"
-        heading = f"I couldn't find {target} at open restaurants{location} matching your filters."
+        limits = []
+        if max_price_inr is not None:
+            limits.append(f"₹{max_price_inr} or less")
+        if spice_max is not None:
+            limits.append(f"spice level {spice_max} or lower")
+        constraint = " with " + " and ".join(limits) if limits else ""
+        heading = f"I couldn't find {target} available for you at open restaurants{location}{constraint}."
+        if browsing_only:
+            heading += f" Your delivery city is {profile_city}."
         if state.get("allergens"):
             heading += " I kept your allergy exclusions in place."
         if state.get("dietary_preferences") == "veg":
@@ -860,7 +953,9 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
         for idx, (r, d) in enumerate(candidates, start=1)
     ]
     if browsing_only:
-        question = f"Your delivery city is {profile_city}. Update your profile to order in {city}."
+        question = f"Update your profile to order in {city}."
+        if exact_search:
+            question = f"Your delivery city is {profile_city}. " + question
     else:
         question = "Which one would you like to add? (Reply e.g. 'select 1')"
         result.update(

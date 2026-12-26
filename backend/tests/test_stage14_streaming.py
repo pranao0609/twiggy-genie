@@ -106,7 +106,8 @@ def test_stage14_sse_stream_auth_ordering_cart_and_approval(client: TestClient) 
 
     completed = events[-1]["data"]
     tid = completed["thread_id"]
-    assert "R076" in completed["assistant_reply"] and "R022" in completed["assistant_reply"]
+    assert "R076" in completed["assistant_reply"] and "R022" not in completed["assistant_reply"]
+    assert "D1879" in completed["assistant_reply"]
 
     # 3. Cross-user conversation isolation on streaming endpoint
     assert (

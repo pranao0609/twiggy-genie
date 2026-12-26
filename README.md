@@ -13,7 +13,7 @@ MCP-native AI food-ordering assistant built for the **India AI Open Round 2 — 
 | M1 Authentication, profiles, addresses, `/api/eval/token` | **Implemented & verified** |
 | M2 Commerce API, search, ETA, menus, carts, orders, simulator | **Implemented & verified** |
 | M3 Exact 8 MCP tools over Streamable HTTP (`/mcp/`, Bearer auth) | **Implemented & verified locally** |
-| M4 LangGraph Genie agent (Groq `openai/gpt-oss-120b` + deterministic fallback) | **Implemented & verified** |
+| M4 LangGraph Genie agent (Groq, optional Gemini, deterministic fallback) | **Implemented & verified** |
 | M5 Dietary, allergen, budget, prompt-injection & high-value (`> ₹2,000`) guardrails | **Implemented & verified** |
 | M6 Stage 18 evaluation framework (`eval_20261224T072809Z_d49968`) | **40/40 (100%), 0% violations, 15/15 adversarial** |
 | G1 SSE streaming replies & tool trace | **Implemented & verified** |
@@ -169,6 +169,21 @@ npm run dev
 Open `http://localhost:3000` (or `http://127.0.0.1:3000`). The landing page performs a live health check against `${NEXT_PUBLIC_API_URL}/health`.
 
 ---
+
+## Genie intent fallback
+
+Set `LLM_PROVIDER=groq` and add `GROQ_API_KEY` to the backend environment or local `backend/.env`. Both Groq models use this key. Add `GEMINI_API_KEY` to enable Google as a backup. Restart the backend after changing settings. Keep keys out of frontend variables and source control.
+
+Genie tries these options in order until it gets a valid intent.
+
+1. Groq primary (`LLM_MODEL=openai/gpt-oss-120b`)
+2. Groq secondary (`GROQ_FALLBACK_MODEL=openai/gpt-oss-20b`)
+3. Google Gemini (`GEMINI_MODEL=gemini-3.1-flash-lite`)
+4. Local deterministic parser
+
+Missing keys skip the corresponding provider. To disable a backup, leave its model setting empty. When Gemini is enabled and Groq is unavailable or returns invalid output, Google receives the current message and a flag indicating whether confirmation is pending. Set `LLM_PROVIDER=deterministic` to keep intent parsing entirely local.
+
+With multiple models configured, Genie divides `LLM_TIMEOUT_SECONDS` between them and tries each once. A single Groq model retains the existing `LLM_MAX_RETRIES` behavior. The fallback covers classification only. It never retries cart or order actions.
 
 ## Testing, Linting & Build Commands
 

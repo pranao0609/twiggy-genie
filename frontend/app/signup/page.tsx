@@ -1,5 +1,6 @@
 "use client";
 
+import { AuthStartupNotice } from "@/components/AuthStartupNotice";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useState } from "react";
@@ -37,7 +38,7 @@ export default function SignupPage() {
       setError(res.message);
       return;
     }
-    if (!res.data.token) {
+    if (!res.data?.token) {
       setError("Account created but no auth token was returned by the server.");
       return;
     }
@@ -53,12 +54,6 @@ export default function SignupPage() {
           <h1>Create your account</h1>
           <p className="muted text-sm">Personalize your dining profile for safer, faster ordering.</p>
         </div>
-
-        {error && (
-          <div className="alert alert-err mb-2" role="alert">
-            {error}
-          </div>
-        )}
 
         <form onSubmit={handleSubmit} className="form-stack">
           <div className="field">
@@ -130,6 +125,12 @@ export default function SignupPage() {
               </select>
             </div>
           </div>
+          <AuthStartupNotice loading={loading} />
+          {error && (
+            <div className="alert alert-err" role="alert">
+              {error}
+            </div>
+          )}
           <button type="submit" disabled={loading} className="btn btn-primary btn-lg mt-1">
             {loading ? "Creating account..." : "Create account"}
           </button>

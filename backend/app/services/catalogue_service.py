@@ -354,6 +354,14 @@ def list_restaurants(
     )
 
 
+def restaurant_locations(db: Session, query: str) -> list[dict[str, str]]:
+    """Public identity fields only, for explaining a profile-filtered search miss."""
+    stmt = select(Restaurant.id, Restaurant.name, Restaurant.city).where(
+        (Restaurant.id == query.upper()) | Restaurant.name.icontains(query, autoescape=True)
+    )
+    return [dict(row) for row in db.execute(stmt).mappings()]
+
+
 def get_restaurant_detail(
     db: Session,
     restaurant_id: str,

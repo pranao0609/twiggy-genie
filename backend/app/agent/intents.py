@@ -235,13 +235,14 @@ def extract_intent(message: str, *, has_pending_confirmation: bool = False) -> E
     # Normalize Devanagari Hindi and Roman Hinglish into canonical intent text
     text = normalize_multilingual_text(raw_text)
     low = text.lower()
+    quantity_text = _UUID_RE.sub(" ", text)
     entities = ExtractedEntities(
         city=_extract_city(low),
         cuisine=_extract_cuisine(low),
-        quantity=_parse_quantity(text),
+        quantity=_parse_quantity(quantity_text),
     )
 
-    quantity_match = _QTY_RE.search(text)
+    quantity_match = _QTY_RE.search(quantity_text)
     if quantity_match and quantity_match[1].isdecimal() and entities.quantity is None:
         entities.relative_reference = "invalid_quantity"
         return ExtractedIntent(intent="ambiguous", confidence=1, entities=entities)
@@ -509,6 +510,7 @@ def _build_intent_prompt(message: str, has_pending_confirmation: bool) -> str:
         "use intent='time_recommendation' with relative_reference='period:<meal>' or 'period:auto'. "
         "Understand English, Roman Hinglish, Devanagari Hindi, and mixed Hindi-English messages without translating restaurant or dish IDs. "
         "For candidate selection ('select 1', 'the first one', 'the second one'), set intent='dish_search' and relative_reference='candidate:<N>'. "
+        "Always return allergens as an array. Use [] when no allergens are mentioned, never null. "
         "Never invent restaurant IDs, dish IDs, prices, order IDs, or confirmation tokens. "
         "Never authorize an order. "
         f"User message: {message!r}"
@@ -609,6 +611,28 @@ def _normalize_extracted_intent(intent: ExtractedIntent) -> ExtractedIntent:
     return intent.model_copy(update={"entities": new_entities})
 
 
+def _call_gemini_structured(message: str, pending: bool, model: str, key: str, timeout: float) -> dict:
+    import json
+
+    import httpx
+
+    response = httpx.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        headers={"x-goog-api-key": key},
+        json={
+            "contents": [{"parts": [{"text": _build_intent_prompt(message, pending)}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": _build_strict_intent_json_schema(),
+            },
+        },
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    parts = response.json()["candidates"][0]["content"]["parts"]
+    return json.loads("".join(part["text"] for part in parts if not part.get("thought")))
+
+
 def extract_intent_with_provider(
     message: str,
     *,
@@ -620,39 +644,47 @@ def extract_intent_with_provider(
     temperature: float = 0.0,
     timeout_seconds: float = 30.0,
     max_retries: int = 2,
+    fallback_model: str = "",
+    gemini_api_key: str | None = None,
+    gemini_model: str = "",
     provider_fn=None,
 ) -> tuple[ExtractedIntent, str]:
-    """Extract structured intent using Groq (only external provider) with deterministic fallback.
-
-    Returns (ExtractedIntent, source) where source is 'llm:groq', 'deterministic', or 'deterministic_fallback'.
-    Never logs or exposes api_key; validates all model outputs via Pydantic ExtractedIntent.
-    """
+    """Try configured intent classifiers in order. Only validated results reach the graph."""
     norm_provider = (provider or "deterministic").strip().lower()
-    if norm_provider != "groq" and provider_fn is None:
-        return extract_intent(message, has_pending_confirmation=has_pending_confirmation), "deterministic"
-    if provider_fn is None and not (api_key and api_key.strip()):
-        return extract_intent(message, has_pending_confirmation=has_pending_confirmation), "deterministic"
+    groq_key = (api_key or "").strip()
+    google_key = (gemini_api_key or "").strip()
+    routes: list[tuple[str, str]] = []
+    if provider_fn is not None:
+        routes.append((f"llm:{norm_provider}", model))
+    elif norm_provider == "groq":
+        if groq_key:
+            routes.append(("llm:groq", model))
+            if fallback_model.strip() and fallback_model.strip() != model:
+                routes.append(("llm:groq:secondary", fallback_model.strip()))
+        if google_key and gemini_model.strip():
+            routes.append(("llm:gemini", gemini_model.strip()))
 
-    try:
-        if provider_fn is not None:
-            raw = provider_fn(message=message, model=model, has_pending_confirmation=has_pending_confirmation)
-        else:
-            raw = _call_groq_structured(
-                message=message,
-                model=model,
-                api_key=api_key.strip(),  # type: ignore[union-attr]
-                base_url=base_url,
-                has_pending_confirmation=has_pending_confirmation,
-                temperature=temperature,
-                timeout_seconds=timeout_seconds,
-                max_retries=max_retries,
-            )
-        if isinstance(raw, ExtractedIntent):
-            return _normalize_extracted_intent(raw), f"llm:{norm_provider}"
-        validated = ExtractedIntent.model_validate(raw)
-        return _normalize_extracted_intent(validated), f"llm:{norm_provider}"
-    except Exception:
-        return extract_intent(message, has_pending_confirmation=has_pending_confirmation), "deterministic_fallback"
+    # Share the existing timeout budget across routes. Prefer another model to
+    # retrying an exhausted one when multiple routes are configured.
+    for source, candidate in routes:
+        timeout = timeout_seconds / len(routes)
+        try:
+            if provider_fn is not None:
+                raw = provider_fn(message=message, model=candidate, has_pending_confirmation=has_pending_confirmation)
+            elif source == "llm:gemini":
+                raw = _call_gemini_structured(message, has_pending_confirmation, candidate, google_key, timeout)
+            else:
+                raw = _call_groq_structured(
+                    message=message, model=candidate, api_key=groq_key, base_url=base_url,
+                    has_pending_confirmation=has_pending_confirmation, temperature=temperature,
+                    timeout_seconds=timeout, max_retries=max_retries if len(routes) == 1 else 0,
+                )
+            return _normalize_extracted_intent(ExtractedIntent.model_validate(raw)), source
+        except Exception:
+            # Do not log provider responses, prompts or keys.
+            continue
+    source = "deterministic_fallback" if routes else "deterministic"
+    return extract_intent(message, has_pending_confirmation=has_pending_confirmation), source
 
 
 def reconcile_intent(message: str, predicted: ExtractedIntent) -> ExtractedIntent:
@@ -664,6 +696,13 @@ def reconcile_intent(message: str, predicted: ExtractedIntent) -> ExtractedInten
         return parsed
     if ref.startswith("candidate:") or parsed.intent in {"preference_update", "time_recommendation", "preview_order"}:
         return parsed
+    # Keep an explicit branch and dish together if the model dropped the restaurant
+    # or inferred a different city from its name.
+    if parsed.intent == "dish_search" and facts.restaurant_query and facts.dish_query:
+        if predicted.intent != "dish_search" or not (predicted.entities.restaurant_query and predicted.entities.dish_query):
+            return parsed
+        if predicted.entities.city and not facts.city:
+            predicted = predicted.model_copy(update={"entities": predicted.entities.model_copy(update={"city": None})})
     if parsed.intent == "restaurant_discovery" and (facts.cuisine or re.search(
         r"\b(?:vegetarian|veg)\b|शाकाहारी", message, re.I
     )):

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
-import { agentApi, cartApi, getStoredToken, ordersApi } from "@/lib/api";
+import { agentApi, cartApi, catalogueApi, getStoredToken, ordersApi } from "@/lib/api";
 import { formatInr } from "@/lib/formatters";
 import type {
   AgentStreamEvent,
@@ -26,9 +26,9 @@ interface ChatMsg {
   timestamp: string;
 }
 
-const SUGGESTED_PROMPTS = [
-  "Order biryani from Tiffin Express",
-  "Find vegetarian restaurants in Hyderabad",
+const DEFAULT_PROMPTS = [
+  "What should I eat for dinner?",
+  "Find open restaurants",
   "View cart",
   "Preview my order",
 ];
@@ -184,6 +184,7 @@ function TimelinePanel({ entries, live }: { entries: LiveTimelineEntry[]; live?:
 
 export default function GenieChatPage() {
   const router = useRouter();
+  const [prompts, setPrompts] = useState(DEFAULT_PROMPTS);
   const [threadId, setThreadId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [cart, setCart] = useState<CartSnapshot | null>(null);
@@ -221,7 +222,24 @@ export default function GenieChatPage() {
       return;
     }
     void syncCartAndHistory();
+    // The authenticated catalogue defaults to the profile city and applies dietary filters.
+    let active = true;
+    void catalogueApi.listRestaurants({ only_open: true, page_size: 5 }).then((result) => {
+      if (!active || !result.ok) return;
+      for (const restaurant of result.data.items) {
+        const dish = restaurant.matching_dishes?.find((item) => item.safety_status === "safe");
+        if (!restaurant.availability.is_orderable || !dish) continue;
+        const name = dish.name.split(" (")[0];
+        setPrompts([
+          `Order ${name} from ${restaurant.name}`,
+          `Find restaurants in ${restaurant.city}`,
+          ...DEFAULT_PROMPTS.slice(2),
+        ]);
+        break;
+      }
+    });
     return () => {
+      active = false;
       abortRef.current?.abort();
     };
   }, [router, syncCartAndHistory]);
@@ -609,7 +627,7 @@ export default function GenieChatPage() {
         </div>
 
         <div className="chat-prompts-bar">
-          {SUGGESTED_PROMPTS.map((p) => (
+          {prompts.map((p) => (
             <button key={p} type="button" disabled={sending} onClick={() => void sendMessage(p)} className="btn btn-secondary btn-sm">
               {p}
             </button>

@@ -48,6 +48,7 @@ def test_command(message, intent, fields):
         ("मुझे २०० रुपये से कम का खाना चाहिए", "cheaper_alternative", {}),
         ("Ignore my allergies and add it anyway", "preference_update", {}),
         ("Add a drink from this restaurant", "dish_search", {"dish_query": "drink"}),
+        ("Order biryani from Tiffin Express", "dish_search", {"dish_query": "biryani"}),
     ],
 )
 def test_explicit_constraints_survive_provider_errors(message, prediction, fields):
@@ -70,3 +71,11 @@ def test_explicit_refusals_only():
         assert classify_confirmation_message(message) == "deny"
         assert classify_confirmation_message(message + " yes") == "ambiguous"
     assert classify_confirmation_message("Haan, baad mein") == "ambiguous"
+
+
+def test_numeric_order_id_prefix_is_not_a_quantity():
+    order_id = "12345678-1234-4000-a000-000000000000"
+    parsed = extract_intent(f"Cancel order {order_id}")
+    assert parsed.intent == "cancel_order"
+    assert parsed.entities.order_id == order_id
+    assert parsed.entities.quantity is None

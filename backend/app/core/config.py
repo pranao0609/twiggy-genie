@@ -54,9 +54,12 @@ class Settings(BaseSettings):
     def mcp_allowed_hosts_list(self) -> list[str]:
         return [h.strip() for h in self.mcp_allowed_hosts.split(",") if h.strip()]
 
-    # Stage 12 LangGraph Genie Agent settings (Groq only; no hardcoded API keys)
+    # Stage 12 LangGraph Genie Agent settings (backend only)
     llm_provider: str = Field(default="groq")
     llm_model: str = Field(default="openai/gpt-oss-120b")
+    groq_fallback_model: str = "openai/gpt-oss-20b"
+    gemini_api_key: str | None = Field(default=None, repr=False)
+    gemini_model: str = "gemini-3.1-flash-lite"
     groq_api_key: str | None = Field(default=None)
     llm_base_url: str = Field(default="https://api.groq.com/openai/v1")
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)

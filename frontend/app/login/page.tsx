@@ -1,5 +1,6 @@
 "use client";
 
+import { AuthStartupNotice } from "@/components/AuthStartupNotice";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useState } from "react";
@@ -25,7 +26,7 @@ export default function LoginPage() {
       setError(res.message);
       return;
     }
-    if (!res.data.token) {
+    if (!res.data?.token) {
       setError("Login succeeded but no auth token was returned by the server.");
       return;
     }
@@ -41,12 +42,6 @@ export default function LoginPage() {
           <h1>Welcome back</h1>
           <p className="muted text-sm">Log in to manage your cart, preferences, and orders.</p>
         </div>
-
-        {error && (
-          <div className="alert alert-err mb-2" role="alert">
-            {error}
-          </div>
-        )}
 
         <form onSubmit={handleSubmit} className="form-stack">
           <div className="field">
@@ -87,6 +82,12 @@ export default function LoginPage() {
             </div>
           </div>
 
+          <AuthStartupNotice loading={loading} />
+          {error && (
+            <div className="alert alert-err" role="alert">
+              {error}
+            </div>
+          )}
           <button type="submit" disabled={loading} className="btn btn-primary btn-lg mt-1">
             {loading ? "Signing in..." : "Log in"}
           </button>

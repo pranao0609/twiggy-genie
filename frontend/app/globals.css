@@ -854,3 +854,26 @@ button, input, select, textarea {
     animation-duration: 0.01ms !important;
   }
 }
+
+.auth-startup {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-start;
+  padding: 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-warm);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.auth-startup svg {
+  flex: none;
+  margin-top: 0.1rem;
+  color: var(--accent);
+}
+
+@media (max-width: 420px) {
+  .auth-wrap .grid-2 {
+    grid-template-columns: 1fr !important;
+  }
+}
