@@ -792,7 +792,7 @@ def test_stage12_multiturn_filter_persistence(
     assert "Rs. 228" in reply
     assert "Rs. 286" not in reply and "Rs. 343" not in reply
 
-    # Selecting the dish clears pending constraints
+    # Selecting the dish clears menu-selection spice filter while preserving explicit total budget across turns
     r1_add = client.post(
         "/api/agent/chat",
         headers=headers_veg,
@@ -801,7 +801,8 @@ def test_stage12_multiturn_filter_persistence(
     assert r1_add.status_code == 200
     assert r1_add.json()["workflow_status"] == "cart_updated"
     meta1_done = _latest_persisted_meta(t1)
-    assert "pending_max_price_inr" not in meta1_done
+    assert meta1_done.get("pending_max_price_inr") == 250
+    assert "pending_spice_max" not in meta1_done
     assert "pending_spice_max" not in meta1_done
 
     # 2. Spice constraint survives restaurant selection (R076 has no veg biryani with spice <= 1)

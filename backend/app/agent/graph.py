@@ -590,13 +590,18 @@ def node_unsupported_remove(state: GenieState) -> dict[str, Any]:
 def node_discover_restaurants(state: GenieState) -> dict[str, Any]:
     _emit_status("discover_restaurants", "Finding restaurants")
     entities = state.get("entities") or {}
+    effective_budget = (
+        entities.get("max_price_inr")
+        if entities.get("max_price_inr") is not None
+        else state.get("pending_max_price_inr")
+    )
     args: dict[str, Any] = {"only_open": True, "page_size": 5}
     if entities.get("city"):
         args["city"] = entities["city"]
     if entities.get("cuisine"):
         args["cuisine"] = entities["cuisine"]
-    if entities.get("max_price_inr"):
-        args["max_price_inr"] = entities["max_price_inr"]
+    if effective_budget is not None:
+        args["max_price_inr"] = effective_budget
     if entities.get("spice_max") is not None:
         args["spice_max"] = entities["spice_max"]
 
@@ -621,6 +626,7 @@ def node_discover_restaurants(state: GenieState) -> dict[str, Any]:
         "menu_candidates": [],
         "pending_dish_query": None,
         "pending_quantity": None,
+        "pending_max_price_inr": effective_budget,
         "restaurant_candidates": items,
         "selected_restaurant": items[0],
         "workflow_status": "browsing",
@@ -636,7 +642,11 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
     rest_query = (entities.get("restaurant_query") or "").strip() or None
     rel_ref = entities.get("relative_reference") or ""
     qty = int(entities.get("quantity") or 0) or None
-    max_price_inr = entities.get("max_price_inr")
+    max_price_inr = (
+        entities.get("max_price_inr")
+        if entities.get("max_price_inr") is not None
+        else state.get("pending_max_price_inr")
+    )
     spice_max = entities.get("spice_max")
 
     # 1. Explicit candidate selection from preserved restaurant_candidates or menu_candidates
@@ -684,6 +694,21 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
         chosen = menu_candidates[idx]
         restaurant = chosen.get("restaurant") or state.get("selected_restaurant")
         add_qty = qty or int(state.get("pending_quantity") or 1)
+        unit_price = int(chosen.get("price_inr") or 0)
+        line_total = unit_price * add_qty
+        if max_price_inr is not None and unit_price > 0 and line_total > max_price_inr:
+            return {
+                "selected_restaurant": restaurant,
+                "pending_max_price_inr": max_price_inr,
+                "workflow_status": "clarifying",
+                "requires_clarification": True,
+                "assistant_reply": (
+                    f"Adding {add_qty} × {chosen['name']} (Rs. {unit_price} each = Rs. {line_total}) "
+                    f"would exceed your budget of Rs. {max_price_inr}. Your cart is unchanged. "
+                    "Please pick a lower-priced option, reduce the quantity, or raise your budget."
+                ),
+                "tool_trace": _record_trace(state, node="select_menu", outcome="ok"),
+            }
         add_data, trace, add_err = _safe_mcp_call(
             state, "select_menu", "add_to_cart", {"dish_id": chosen["id"], "quantity": add_qty}
         )
@@ -696,7 +721,7 @@ def node_select_menu(state: GenieState) -> dict[str, Any]:
             "cart_version": add_data.get("version"),
             "pending_quantity": None,
             "pending_dish_query": None,
-            "pending_max_price_inr": None,
+            "pending_max_price_inr": max_price_inr,
             "pending_spice_max": None,
             "workflow_status": "cart_updated",
             "assistant_reply": (
@@ -997,9 +1022,11 @@ def node_modify_cart(state: GenieState) -> dict[str, Any]:
         return {"workflow_status": "error", "error": err, "assistant_reply": err["message"], "tool_trace": trace}
 
     current_qty = 0
+    unit_price = int(dish.get("price_inr") or dish.get("unit_price_inr") or 0)
     for item in cart_data.get("items") or []:
         if item["dish_id"] == dish_id:
             current_qty = int(item["quantity"])
+            unit_price = int(item.get("unit_price_inr") or unit_price)
             break
 
     if rel_ref == "increment_last_dish":
@@ -1017,6 +1044,26 @@ def node_modify_cart(state: GenieState) -> dict[str, Any]:
                 f"{dish_id} is currently at qty {current_qty}. "
                 "The 8-tool MCP add_to_cart endpoint can only increase quantity; "
                 "please lower it via PATCH /api/cart/items/{dish_id}."
+            ),
+            "tool_trace": trace,
+        }
+
+    active_budget = (
+        entities.get("max_price_inr")
+        if entities.get("max_price_inr") is not None
+        else state.get("pending_max_price_inr")
+    )
+    projected_total = int(cart_data.get("grand_total_inr") or 0) + (unit_price * delta)
+    if active_budget is not None and unit_price > 0 and projected_total > active_budget:
+        return {
+            "cart_snapshot": cart_data,
+            "cart_version": cart_data.get("version"),
+            "pending_max_price_inr": active_budget,
+            "workflow_status": "clarifying",
+            "requires_clarification": True,
+            "assistant_reply": (
+                f"Updating {dish_id} to qty {target_qty} would bring your total to Rs. {projected_total}, "
+                f"which exceeds your budget of Rs. {active_budget}. Your cart is unchanged."
             ),
             "tool_trace": trace,
         }
@@ -1120,9 +1167,14 @@ def node_view_cart(state: GenieState) -> dict[str, Any]:
 def node_preview_order(state: GenieState) -> dict[str, Any]:
     _emit_status("preview_order", "Calculating order preview")
     entities = state.get("entities") or {}
+    active_budget = (
+        entities.get("max_price_inr")
+        if entities.get("max_price_inr") is not None
+        else state.get("pending_max_price_inr")
+    )
     args: dict[str, Any] = {}
-    if entities.get("max_price_inr"):
-        args["explicit_max_budget_inr"] = entities["max_price_inr"]
+    if active_budget is not None:
+        args["explicit_max_budget_inr"] = active_budget
     prev, trace, err = _safe_mcp_call(state, "preview_order", "preview_order", args)
     if err:
         return {"workflow_status": "error", "error": err, "assistant_reply": err["message"], "tool_trace": trace}

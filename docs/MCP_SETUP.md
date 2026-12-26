@@ -2,7 +2,7 @@
 
 ## 1. Endpoint & Transport
 - **Local URL:** `http://127.0.0.1:8000/mcp/`
-- **Production URL (after Render deployment):** `https://<BACKEND_DOMAIN>/mcp/`
+- **Production URL (LIVE & VERIFIED):** `https://twiggy-genie-a9sq.onrender.com/mcp/`
 - **Trailing Slash Note:** Always include the trailing slash (`/mcp/`). `POST /mcp` without a trailing slash returns `307 Temporary Redirect` to `/mcp/`.
 - **Transport:** Streamable HTTP (`stateless_http=True`, `json_response=True`)
 - **SDK:** Official Python MCP SDK (`mcp`)

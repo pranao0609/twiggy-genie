@@ -2,7 +2,23 @@
 
 MCP-native AI food-ordering assistant built for the **India AI Open Round 2 — AI Engineer (Build)** competition.
 
-> **Current Status:** Complete local verified build through **Stage 19.1.1** (`256` backend tests passing, `40/40` Stage 18 deterministic eval with `0.00%` violations, `15/15` adversarial passed, `12` redesigned Next.js `15.5.31` routes browser-verified across desktop/tablet/mobile with `38` screenshots, `7/7` live browser-to-Groq turns correlated). **Public Render deployment is prepared (`render.yaml`, `backend/Dockerfile`) and awaiting billing/provisioning approval (Stage 20).**
+> **Current Status:** **LIVE in production ($0 stack)** — Frontend on [Vercel Hobby](https://twiggy-genie-two-alpha.vercel.app/), Backend + MCP (`/mcp/`) on [Render Free](https://twiggy-genie-a9sq.onrender.com/health), PostgreSQL on Neon Free (`120` restaurants, `3,000` dishes, `0` orphans). `260` backend tests passing, `40/40` Stage 18 deterministic eval (`0.00%` violations, `15/15` adversarial), `38` redesigned UI screenshots, `7/7` live browser-to-Groq turns correlated.
+
+---
+
+## Quick Test Token (For Evaluators & MCP Clients)
+
+Create a fresh isolated evaluation user and obtain a Bearer JWT usable on both REST (`/api/*`) and MCP (`/mcp/`):
+
+```bash
+curl -s -X POST https://twiggy-genie-a9sq.onrender.com/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Hyderabad","budget":500}'
+```
+
+Response: `{"token":"<JWT>"}`
+
+Connect any Streamable HTTP MCP client to **`https://twiggy-genie-a9sq.onrender.com/mcp/`** with header `Authorization: Bearer <JWT>`. (Note: `POST /mcp` without trailing slash returns `307` redirecting to `/mcp/`.)
 
 ---
 
@@ -10,12 +26,12 @@ MCP-native AI food-ordering assistant built for the **India AI Open Round 2 — 
 
 | Feature | Status |
 | --- | --- |
-| M1 Authentication, profiles, addresses, `/api/eval/token` | **Implemented & verified** |
-| M2 Commerce API, search, ETA, menus, carts, orders, simulator | **Implemented & verified** |
-| M3 Exact 8 MCP tools over Streamable HTTP (`/mcp/`, Bearer auth) | **Implemented & verified locally** |
-| M4 LangGraph Genie agent (Groq, optional Gemini, deterministic fallback) | **Implemented & verified** |
-| M5 Dietary, allergen, budget, prompt-injection & high-value (`> ₹2,000`) guardrails | **Implemented & verified** |
-| M6 Stage 18 evaluation framework (`eval_20261224T072809Z_d49968`) | **40/40 (100%), 0% violations, 15/15 adversarial** |
+| M1 Authentication, profiles, addresses, `/api/eval/token` | **Implemented & verified live** |
+| M2 Commerce API, search, ETA, menus, carts, orders, simulator | **Implemented & verified live** |
+| M3 Exact 8 MCP tools over Streamable HTTP (`/mcp/`, Bearer auth) | **Implemented & verified live** |
+| M4 LangGraph Genie agent (Groq `openai/gpt-oss-120b` + deterministic fallback) | **Implemented & verified** |
+| M5 Dietary, allergen, budget (`quantity × price`), prompt-injection & high-value (`> ₹2,000`) guardrails | **Implemented & verified** |
+| M6 Evaluation framework (`eval_20261226T062828Z_81baeb`) | **40/40 (100%), 0% violations, 15/15 adversarial, 0.75 avg tool calls, 214.5 ms avg latency, cost `null` (deterministic)** |
 | G1 SSE streaming replies & tool trace | **Implemented & verified** |
 | G2 Persistent preference memory | **Implemented & verified** |
 | G3 Live order tracking SSE (`Last-Event-ID` replay) | **Implemented & verified** |
@@ -26,11 +42,13 @@ MCP-native AI food-ordering assistant built for the **India AI Open Round 2 — 
 ## Documentation Links
 
 - **System Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
+- **Demo Walkthrough & Pitch Script:** [docs/DEMO_WALKTHROUGH.md](docs/DEMO_WALKTHROUGH.md)
 - **REST API Reference:** [docs/API.md](docs/API.md)
 - **MCP Setup (Inspector, Cursor, Claude Desktop):** [docs/MCP_SETUP.md](docs/MCP_SETUP.md)
 - **Security & Guardrails:** [docs/SECURITY.md](docs/SECURITY.md)
 - **Evaluation Report (M6):** [docs/EVALUATION.md](docs/EVALUATION.md)
 - **Environment Reference:** [.env.example](.env.example)
+- **GitHub Repository:** https://github.com/pranao0609/twiggy-genie
 - **Stage 20 Audit & Deployment Readiness:** [`docs/final-verification/`](docs/final-verification/)
 
 ## Public Deployment Status ($0 Zero-Cost Architecture)
@@ -41,7 +59,10 @@ MCP-native AI food-ordering assistant built for the **India AI Open Round 2 — 
   - **LLM:** Groq API free tier (`openai/gpt-oss-120b`, backend-only)
   - *(Paid always-on Render Blueprint preserved separately at [`render.yaml`](render.yaml).)*
 - **Free-Tier Notice:** Render Free spins down after ~15 minutes of inactivity (typical cold start 30–60s) and Neon Free scales compute to zero when idle. **24/7 uninterrupted uptime is not guaranteed on free tiers.**
-- **Production URLs:** *Pending live provisioning approval (no services created yet).*
+- **Production URLs:**
+  - **Backend Health:** https://twiggy-genie-a9sq.onrender.com/health (**verified live `200 OK`**)
+  - **Public MCP Endpoint (Streamable HTTP + Bearer JWT):** `https://twiggy-genie-a9sq.onrender.com/mcp/` (**verified live — exact 8 tools, auth, isolation, confirmation & prompt-injection stripping PASS**)
+  - **Frontend (Vercel Hobby):** https://twiggy-genie-two-alpha.vercel.app/ (**live**)
 
 ## AI Tools Usage Log
 - Built iteratively with AI coding assistance for architecture drafting, test authoring, UI refinement, and documentation verification; all code, database migrations, security policies, and live tests were executed and validated against isolated PostgreSQL 17 and live Groq API calls.
@@ -249,8 +270,18 @@ All catalogue endpoints accept optional Bearer authentication (invalid, expired,
 - `GET /api/restaurants/{restaurant_id}/menu` — restaurant menu with safety & allergen metadata statuses
 - `GET /api/restaurants/{restaurant_id}/dishes/{dish_id}` — single dish detail (cross-restaurant ID returns `404`)
 
+## Test Logins & Dataset Instructions
+
+- **Test accounts (no hardcoded production passwords):**
+  - **Web UI:** Sign up directly at https://twiggy-genie-two-alpha.vercel.app/signup with any email, password (`≥ 8` chars), city, and dietary profile (`veg`, `jain`, `eggetarian`, or `nonveg`).
+  - **Automated API / MCP evaluations:** Call `POST https://twiggy-genie-a9sq.onrender.com/api/eval/token` (see snippet at top of README) to create an isolated user and receive a fresh Bearer JWT usable on both REST and `/mcp/`.
+- **Dataset download:** https://d2ufls9ug2ki79.cloudfront.net/uploaded/1797832421911-twiggy_genie_v1.zip (`120` restaurants, `3,000` dishes, `40` sample intents; extract into `backend/data/extracted/twiggy_genie_v1/`, then run `python scripts/seed_dataset.py` and `python scripts/audit_dataset.py`).
+
 ## Known Limitations
 
-- Stage 6+ features (carts, orders, `/mcp` Streamable HTTP tools, LangGraph agent) are not yet implemented.
+- **Free-tier cold starts:** Render Free spins down after ~15 minutes idle (30–60s cold start) and Neon Free scales compute to zero when idle (~1–3s wake). Continuous 24/7 zero-latency uptime is not guaranteed on free tiers.
+- **Unimplemented bonus features:** Voice ordering, group ordering via shared links, and weather-based suggestions are not implemented (Hinglish, Devanagari Hindi, and time-of-day recommendations are implemented and verified).
+- **Transitive build-time advisory:** `postcss <=8.5.22` remains under Next.js `15.5.31` (mitigated as build-time CSS processing only; full clear requires breaking major Next.js 16).
+- **External GUI client screenshots:** Live production `/mcp/` is verified end-to-end via the official Python MCP SDK (`Streamable HTTP`); interactive Cursor and Claude Desktop GUI screenshots were not captured in this environment.
 - `X-Forwarded-For` first-hop IP extraction in rate limiting requires a trusted reverse proxy in production to overwrite spoofed client headers.
 - Automated TTL cleanup for expired `is_eval_user = true` accounts is not yet scheduled (bounded by `MAX_EVAL_USERS`).
